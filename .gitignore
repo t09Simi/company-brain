@@ -4,5 +4,9 @@
 .venv/
 __pycache__/
 .pytest_cache/
+
 node_modules/
 dist/
+dist-ssr/
+coverage/
+*.log
