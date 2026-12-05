@@ -3,3 +3,5 @@ uvicorn
 pytest
 httpx
 psycopg[binary]
+SQLAlchemy>=2.0.41,<3
+alembic>=1.16,<2
