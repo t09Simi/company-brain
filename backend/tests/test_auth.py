@@ -45,10 +45,8 @@ def test_login_does_not_set_cookie_after_commit_failure(monkeypatch):
     reason="Set RUN_POSTGRES_TESTS=1 to run against local PostgreSQL",
 )
 
-def test_login_and_session_resolution(migration_schema):
+def test_login_and_session_resolution(auth_database):
     connection = auth_database
-    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
-    command.upgrade(config, "head")
     credentials = {"email": " Ravi@Example.test ", "password": "test password"}
 
     with TestClient(app, base_url="https://testserver") as client:
