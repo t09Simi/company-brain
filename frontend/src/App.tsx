@@ -1,121 +1,187 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
+import { useEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
 import './App.css'
 
+const CSRF_HEADER = 'X-CSRF-Token'
+const ACTIVITY_INTERVAL = 60_000
+
+type Profile = {
+  display_name: string
+  email: string
+}
+
+type Session = {
+  profile: Profile
+  csrfToken: string
+}
+
+async function getSession(signal?: AbortSignal): Promise<Session | null> {
+  const response = await fetch('/me', { signal })
+  if (response.status === 401) return null
+
+  const csrfToken = response.headers.get(CSRF_HEADER)
+  if (!response.ok || !csrfToken) throw new Error('Session check failed')
+
+  const profile: Profile = await response.json()
+  return { profile, csrfToken }
+}
+
 function App() {
-  const [count, setCount] = useState(0)
+  const [session, setSession] = useState<Session | null | 'loading' | 'unavailable'>('loading')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const activityButton = useRef<HTMLButtonElement>(null)
+  const activeSession = typeof session === 'object' ? session : null
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void getSession(controller.signal).then(
+      (current) => {
+        if (!controller.signal.aborted) setSession(current)
+      },
+      () => {
+        if (!controller.signal.aborted) setSession('unavailable')
+      },
+    )
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    if (!activeSession) return
+    const controller = new AbortController()
+    const csrfToken = activeSession.csrfToken
+    const button = activityButton.current
+    let lastReport = -Infinity
+
+    async function checkSession() {
+      try {
+        const current = await getSession(controller.signal)
+        if (current?.csrfToken === csrfToken) return
+        setSession((previous) => previous === activeSession ? current : previous)
+      } catch {
+        // A temporary connection failure leaves the current view in place.
+      }
+    }
+
+    function reportActivity(event: Event) {
+      const now = performance.now()
+      if (event.target === button || now - lastReport < ACTIVITY_INTERVAL) return
+      void sendActivity()
+    }
+
+    async function sendActivity() {
+      lastReport = performance.now()
+      try {
+        const response = await fetch('/auth/activity', {
+          method: 'POST',
+          headers: { [CSRF_HEADER]: csrfToken },
+          signal: controller.signal,
+        })
+        if (response.status === 401 || response.status === 403) await checkSession()
+      } catch {
+        // The next eligible interaction can retry.
+      }
+    }
+
+    button?.addEventListener('click', sendActivity)
+    window.addEventListener('pointerdown', reportActivity)
+    window.addEventListener('keydown', reportActivity)
+    const checkTimer = window.setInterval(checkSession, ACTIVITY_INTERVAL)
+    return () => {
+      controller.abort()
+      button?.removeEventListener('click', sendActivity)
+      window.removeEventListener('pointerdown', reportActivity)
+      window.removeEventListener('keydown', reportActivity)
+      window.clearInterval(checkTimer)
+    }
+  }, [activeSession])
+
+  async function signIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    setBusy(true)
+    setError('')
+    try {
+      const response = await fetch('/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: form.get('email'), password: form.get('password') }),
+      })
+      if (response.status === 401) {
+        setError('Check your email and password.')
+        return
+      }
+      if (!response.ok) throw new Error('Sign-in failed')
+      const current = await getSession()
+      if (!current) throw new Error('Session cookie was unavailable')
+      setSession(current)
+    } catch {
+      setError('Could not sign in. Try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function signOut() {
+    if (!activeSession) return
+    setBusy(true)
+    setError('')
+    try {
+      const response = await fetch('/auth/logout', {
+        method: 'POST',
+        headers: { [CSRF_HEADER]: activeSession.csrfToken },
+      })
+      if (!response.ok && response.status !== 401) throw new Error('Sign-out failed')
+      setSession(null)
+    } catch {
+      setError('Could not sign out. Try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.tsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
-
-      <div className="ticks"></div>
-
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
+    <main className="auth-card">
+      <h1>Company Brain</h1>
+      {error && <p role="alert" className="error">{error}</p>}
+      {session === 'loading' && <p role="status">Checking your session…</p>}
+      {session === 'unavailable' && (
+        <>
+          <p role="alert">Could not check your session.</p>
+          <button type="button" onClick={() => window.location.reload()}>Try again</button>
+        </>
+      )}
+      {session === null && (
+        <form className="sign-in" onSubmit={signIn}>
+          <h2>Sign in</h2>
+          <label>
+            Email
+            <input name="email" type="email" autoComplete="username" required />
+          </label>
+          <label>
+            Password
+            <input name="password" type="password" autoComplete="current-password" required />
+          </label>
+          <button disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+          <dl className="demo-account">
+            <dt>Demo email</dt><dd><code>ravi@example.test</code></dd>
+            <dt>Demo password</dt><dd><code>CompanyBrainDemo-2026</code></dd>
+          </dl>
+        </form>
+      )}
+      {activeSession && (
+        <>
+          <h2>Welcome, {activeSession.profile.display_name}</h2>
+          <p>{activeSession.profile.email}</p>
+          <div className="actions">
+            <button type="button" ref={activityButton} className="secondary">Record activity</button>
+            <button type="button" disabled={busy} onClick={signOut}>
+              {busy ? 'Signing out…' : 'Sign out'}
+            </button>
+          </div>
+        </>
+      )}
+    </main>
   )
 }
 

@@ -1,36 +1,11 @@
 import os
+from datetime import timedelta
 from pathlib import Path
-from uuid import uuid4
 
-import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from psycopg import sql
-from psycopg.errors import ForeignKeyViolation, UniqueViolation
-
-
-@pytest.fixture
-def migration_schema(monkeypatch):
-    schema = f"test_cb03_{uuid4().hex}"
-    identifier = sql.Identifier(schema)
-    with psycopg.connect(
-        host=os.environ["POSTGRES_HOST"],
-        port=os.environ.get("POSTGRES_PORT", "5432"),
-        dbname=os.environ["POSTGRES_DB"],
-        user=os.environ["POSTGRES_USER"],
-        password=os.environ["POSTGRES_PASSWORD"],
-        autocommit=True,
-    ) as connection:
-        connection.execute(sql.SQL("CREATE SCHEMA {}").format(identifier))
-        try:
-            # Use the same isolated schema for this connection and Alembic's connections.
-            connection.execute(sql.SQL("SET search_path TO {}").format(identifier))
-            monkeypatch.setenv("PGOPTIONS", f"-c search_path={schema}")
-            yield connection
-        finally:
-            connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))
-
+from psycopg.errors import CheckViolation, ForeignKeyViolation, UniqueViolation
 
 @pytest.mark.skipif(
     os.environ.get("RUN_POSTGRES_TESTS") != "1",
@@ -75,3 +50,53 @@ def test_project_foundation_migration(migration_schema):
     assert connection.execute("SELECT to_regclass('projects')").fetchone() == (None,)
     command.upgrade(config, "0001_project_foundation")
     assert connection.execute("SELECT to_regclass('projects')").fetchone() == ("projects",)
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_TESTS") != "1",
+    reason="Set RUN_POSTGRES_TESTS=1 to run against local PostgreSQL",
+)
+def test_user_sessions_migration(migration_schema):
+    connection = migration_schema
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    command.upgrade(config, "0001_project_foundation")
+    user_id, = connection.execute(
+        """
+        INSERT INTO users (email, display_name, password_hash)
+        VALUES ('ravi@example.test', 'Ravi', 'test-hash') RETURNING id
+        """
+    ).fetchone()
+
+    command.upgrade(config, "0002_user_sessions")
+    insert_session = """
+        INSERT INTO sessions (token_digest, user_id) VALUES (%s, %s)
+        RETURNING last_seen_at, expires_at, revoked_at
+    """
+    laptop_digest = b"a" * 32
+    phone_digest = b"b" * 32
+    last_seen, expires, revoked = connection.execute(
+        insert_session, (laptop_digest, user_id)
+    ).fetchone()
+    connection.execute(insert_session, (phone_digest, user_id))
+    assert last_seen.utcoffset() is not None
+    assert expires - last_seen == timedelta(hours=24)
+    assert revoked is None
+
+    with pytest.raises(UniqueViolation, match="pk_sessions"):
+        connection.execute(insert_session, (laptop_digest, user_id))
+    with pytest.raises(ForeignKeyViolation, match="fk_sessions_user_id"):
+        connection.execute(insert_session, (b"c" * 32, -1))
+    with pytest.raises(CheckViolation, match="ck_sessions_token_digest_length"):
+        connection.execute(insert_session, (b"too-short", user_id))
+
+    connection.execute(
+        "UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE token_digest = %s",
+        (phone_digest,),
+    )
+    assert connection.execute(
+        "SELECT token_digest FROM sessions WHERE user_id = %s AND revoked_at IS NULL",
+        (user_id,),
+    ).fetchall() == [(laptop_digest,)]
+
+    command.downgrade(config, "0001_project_foundation")
+    assert connection.execute("SELECT to_regclass('sessions')").fetchone() == (None,)
+    assert connection.execute("SELECT id FROM users").fetchone() == (user_id,)

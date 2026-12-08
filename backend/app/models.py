@@ -1,13 +1,19 @@
+from datetime import datetime
+
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    LargeBinary,
     MetaData,
     String,
     Text,
     UniqueConstraint,
+    func,
+    text,
     true,
 )
 
@@ -37,6 +43,22 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, server_default=true())
     role: Mapped[str] = mapped_column(Text, server_default="employee")
 
+class UserSession(Base):
+    __tablename__ = "sessions"
+    __table_args__ = (
+        CheckConstraint("octet_length(token_digest) = 32", name="token_digest_length"),
+        Index("ix_sessions_user_id", "user_id"),
+    )
+
+    token_digest: Mapped[bytes] = mapped_column(LargeBinary, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP + INTERVAL '24 hours'")
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 class Team(Base):
     __tablename__ = "teams"
