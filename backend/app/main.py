@@ -1,4 +1,5 @@
 from app.auth import router as auth_router
+from app.projects import router as projects_router
 from app.db import connect_database
 
 import psycopg
@@ -6,6 +7,7 @@ from fastapi import FastAPI, HTTPException
 
 app = FastAPI()
 app.include_router(auth_router)
+app.include_router(projects_router, prefix="/api/v1")
 
 @app.get('/health/live')
 async def read_main():

@@ -162,6 +162,18 @@ def login(request: Request, credentials: dict) -> Response:
     response.headers[CSRF_HEADER] = csrf_token(token)
     return response
 
+def require_current_user(
+    session: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+) -> CurrentUser:
+    if not session:
+        raise HTTPException(401, "Sign-in required")
+    try:
+        user = resolve_session(session)
+    except (psycopg.OperationalError, KeyError) as exc:
+        raise HTTPException(503, "Session check temporarily unavailable") from exc
+    if user is None:
+        raise HTTPException(401, "Sign-in required")
+    return user
 
 @router.get("/me")
 def me(
@@ -171,7 +183,7 @@ def me(
     if not session:
         raise HTTPException(401, "Sign-in required")
     try:
-        user = resolve_session(session)
+        user = require_current_user(session)
     except (psycopg.OperationalError, KeyError) as exc:
         raise HTTPException(503, "Session check temporarily unavailable") from exc
     if user is None:

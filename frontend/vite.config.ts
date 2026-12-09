@@ -11,6 +11,7 @@ export default defineConfig({
     proxy: {
       '/auth': apiProxy,
       '/me': apiProxy,
+      '/api/v1': apiProxy,
     },
   },
 })

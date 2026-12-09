@@ -1,0 +1,81 @@
+import os
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.seed_demo import DEMO_EMAIL, DEMO_PASSWORD, SECOND_DEMO_EMAIL, main as seed_demo
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_TESTS") != "1",
+    reason="Set RUN_POSTGRES_TESTS=1 to run against local PostgreSQL",
+)
+API = "/api/v1"
+
+
+@pytest.fixture
+def seeded_projects(migration_schema):
+    command.upgrade(Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")), "head")
+    seed_demo()
+    seed_demo()
+    return dict(migration_schema.execute("SELECT slug, id FROM projects").fetchall())
+
+
+def test_search_filters_and_paginates_visible_projects(seeded_projects):
+    with TestClient(app) as client:
+        assert client.get(f"{API}/projects").status_code == 401
+        assert client.get(f"{API}/project-filters").status_code == 401
+        assert client.post("/auth/login", json={"email": DEMO_EMAIL, "password": DEMO_PASSWORD}).status_code == 204
+        assert client.get("/me").status_code == 200
+
+        first = client.get(f"{API}/projects", params={"page_size": 3}).json()
+        second = client.get(f"{API}/projects", params={"page_size": 3, "page": 2}).json()
+        third = client.get(f"{API}/projects", params={"page_size": 3, "page": 3}).json()
+        assert first["total"] == second["total"] == third["total"] == 7
+        ids = [project["id"] for result in (first, second, third) for project in result["items"]]
+        assert len(ids) == len(set(ids)) == 7
+        assert seeded_projects["cb-demo-risk-planning"] not in ids
+        assert seeded_projects["cb-demo-incident-review"] in ids
+
+        result = client.get(
+            f"{API}/projects",
+            params=[("skill", "Python"), ("skill", "Java"), ("technology", "postgresql"), ("status", "active")],
+        ).json()
+        assert result["total"] == 3
+        assert [project["name"] for project in result["items"]] == [
+            "AI Onboarding Assistant", "Service Health Dashboard", "Usage Reports"
+        ]
+        result = client.get(f"{API}/projects", params={"q": "Python", "vertical": "People Ops"}).json()
+        assert [project["name"] for project in result["items"]] == ["AI Onboarding Assistant"]
+        empty = client.get(f"{API}/projects", params={"q": "nonexistent"}).json()
+        assert empty["items"] == [] and empty["total"] == 0
+        assert client.get(f"{API}/projects", params={"page": 0}).status_code == 422
+        choices = client.get(f"{API}/project-filters").json()
+        assert "risk modeling" not in choices["skills"]
+        assert "Risk" not in choices["verticals"]
+
+
+def test_detail_uses_membership_and_protects_lead_identity(seeded_projects):
+    hidden = f"{API}/projects/{seeded_projects['cb-demo-risk-planning']}"
+    member = f"{API}/projects/{seeded_projects['cb-demo-incident-review']}"
+    visible = f"{API}/projects/{seeded_projects['cb-demo-service-health']}"
+    with TestClient(app) as ravi, TestClient(app) as maya:
+        assert ravi.get(hidden).status_code == 401
+        assert ravi.post("/auth/login", json={"email": DEMO_EMAIL, "password": DEMO_PASSWORD}).status_code == 204
+        denied = ravi.get(hidden)
+        missing = ravi.get(f"{API}/projects/2147483647")
+        assert denied.status_code == missing.status_code == 404
+        assert denied.json() == missing.json()
+        assert denied.headers["Cache-Control"] == "no-store"
+        assert ravi.get(member).json()["lead"] == "Maya"
+        assert ravi.get(visible).json()["lead"] is None
+
+        assert maya.post("/auth/login", json={"email": SECOND_DEMO_EMAIL, "password": DEMO_PASSWORD}).status_code == 204
+        detail = maya.get(hidden)
+        assert detail.status_code == 200
+        assert detail.json()["required_skills"] == ["python"]
+        assert detail.json()["preferred_skills"] == ["risk modeling"]
+        assert detail.json()["technologies"] == ["postgresql"]

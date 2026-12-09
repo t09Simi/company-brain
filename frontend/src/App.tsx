@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import './App.css'
+import ProjectExplorer from './ProjectExplorer'
 
 const CSRF_HEADER = 'X-CSRF-Token'
 const ACTIVITY_INTERVAL = 60_000
@@ -141,7 +142,7 @@ function App() {
   }
 
   return (
-    <main className="auth-card">
+    <main className={activeSession ? 'auth-card signed-in' : 'auth-card'}>
       <h1>Company Brain</h1>
       {error && <p role="alert" className="error">{error}</p>}
       {session === 'loading' && <p role="status">Checking your session…</p>}
@@ -179,6 +180,7 @@ function App() {
               {busy ? 'Signing out…' : 'Sign out'}
             </button>
           </div>
+          <ProjectExplorer />
         </>
       )}
     </main>
