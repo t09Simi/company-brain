@@ -1,0 +1,214 @@
+from typing import Annotated, Literal
+
+import psycopg
+from fastapi import (
+    APIRouter, Cookie, File, Form, HTTPException, Request, Response, UploadFile,
+)
+from psycopg import sql
+from psycopg.rows import dict_row
+
+from app.auth import SESSION_COOKIE, require_current_user, require_session_write
+from app.db import connect_database
+from app.pdf_validation import validate_pdf
+from app.projects import VISIBLE
+
+router = APIRouter()
+
+def save_document(
+    *,
+    title: str,
+    classification: str,
+    project_id: int | None,
+    uploaded_by: int,
+    pdf_bytes: bytes,
+    group_ids: list[int],
+) -> int:
+    with connect_database() as connection, connection.cursor() as cursor:
+        check_upload_references(
+            cursor,
+            project_id=project_id,
+            curator_id=uploaded_by,
+            group_ids=group_ids,
+        )
+        cursor.execute(
+            """
+            INSERT INTO documents
+                (title, classification, project_id, uploaded_by, pdf_bytes)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (title, classification, project_id, uploaded_by, pdf_bytes),
+        )
+        document_id = cursor.fetchone()[0]
+
+        if group_ids:
+            cursor.executemany(
+                """
+                INSERT INTO document_group_grants (document_id, group_id)
+                VALUES (%s, %s)
+                """,
+                [(document_id, group_id) for group_id in group_ids],
+            )
+
+    return document_id
+
+@router.post("/documents", status_code=201)
+def upload_document(
+    request: Request,
+    response: Response,
+    upload: Annotated[UploadFile, File()],
+    title: Annotated[str, Form()],
+    classification: Annotated[Literal["company", "restricted"], Form()],
+    project_id: Annotated[int | None, Form(gt=0)] = None,
+    group_ids: Annotated[list[int] | None, Form()] = None,
+    session: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+):
+    curator = require_current_user(session)
+    if curator.role != "curator":
+        raise HTTPException(403, "Only curators can upload documents.")
+    require_session_write(request, session)
+
+    title = title.strip()
+    if not title:
+        raise HTTPException(422, "Enter a document title.")
+
+    selected_groups = sorted(set(group_ids or []))
+    if classification == "restricted" and not selected_groups:
+        raise HTTPException(422, "Choose at least one access group.")
+    if classification == "company" and selected_groups:
+        raise HTTPException(422, "Access groups apply only to restricted documents.")
+
+    pdf_bytes = validate_pdf(upload.file)
+
+    try:
+        document_id = save_document(
+            title=title,
+            classification=classification,
+            project_id=project_id,
+            uploaded_by=curator.id,
+            pdf_bytes=pdf_bytes,
+            group_ids=selected_groups,
+        )
+    except psycopg.errors.ForeignKeyViolation as exc:
+        raise HTTPException(
+            409, "An upload reference changed. Refresh your selections and try again."
+        ) from exc
+    except (psycopg.OperationalError, psycopg.errors.QueryCanceled) as exc:
+        raise HTTPException(503, "Document upload temporarily unavailable.") from exc
+
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "id": document_id,
+        "title": title,
+        "classification": classification,
+        "project_id": project_id,
+        "status": "pending",
+    }
+
+def check_upload_references(
+    cursor,
+    *,
+    project_id: int | None,
+    curator_id: int,
+    group_ids: list[int],
+) -> None:
+    if project_id is not None:
+        cursor.execute(
+            sql.SQL(
+                """
+                SELECT 1
+                FROM projects AS p
+                WHERE p.id = %(project_id)s AND {visible}
+                """
+            ).format(visible=VISIBLE),
+            {"project_id": project_id, "viewer_id": curator_id},
+        )
+        if cursor.fetchone() is None:
+            raise HTTPException(404, "Project not found.")
+
+    if group_ids:
+        cursor.execute(
+            "SELECT id FROM access_groups WHERE id = ANY(%s)",
+            (group_ids,),
+        )
+        found_ids = {row[0] for row in cursor.fetchall()}
+        if found_ids != set(group_ids):
+            raise HTTPException(422, "One or more access groups are invalid.")
+
+@router.get("/document-upload-options")
+def document_upload_options(
+    response: Response,
+    session: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+):
+    curator = require_current_user(session)
+    if curator.role != "curator":
+        raise HTTPException(403, "Only curators can view upload options.")
+
+    try:
+        with connect_database() as connection:
+            rows = connection.execute(
+                "SELECT id, name FROM access_groups ORDER BY name, id"
+            ).fetchall()
+    except (psycopg.OperationalError, psycopg.errors.QueryCanceled) as exc:
+        raise HTTPException(503, "Upload options temporarily unavailable.") from exc
+
+    response.headers["Cache-Control"] = "no-store"
+    return {"groups": [{"id": group_id, "name": name} for group_id, name in rows]}
+
+@router.get("/documents/{document_id}")
+def get_document(
+    document_id: int,
+    response: Response,
+    session: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+):
+    viewer = require_current_user(session)
+
+    statement = sql.SQL("""
+        SELECT d.id, d.title, d.classification, d.status,
+               d.project_id, d.created_at
+        FROM documents AS d
+        WHERE d.id = %(document_id)s
+          AND d.status = 'ready'
+          AND (
+              d.classification = 'company'
+              OR (
+                  d.classification = 'restricted'
+                  AND EXISTS (
+                      SELECT 1
+                      FROM document_group_grants AS g
+                      JOIN access_group_memberships AS m
+                        ON m.group_id = g.group_id
+                      WHERE g.document_id = d.id
+                        AND m.user_id = %(viewer_id)s
+                  )
+              )
+          )
+          AND (
+              d.project_id IS NULL
+              OR EXISTS (
+                  SELECT 1
+                  FROM projects AS p
+                  WHERE p.id = d.project_id
+                    AND {visible}
+              )
+          )
+    """).format(visible=VISIBLE)
+
+    try:
+        with connect_database() as connection:
+            with connection.cursor(row_factory=dict_row) as cursor:
+                cursor.execute(
+                    statement,
+                    {"document_id": document_id, "viewer_id": viewer.id},
+                )
+                document = cursor.fetchone()
+    except (psycopg.OperationalError, psycopg.errors.QueryCanceled) as exc:
+        raise HTTPException(503, "Document temporarily unavailable.") from exc
+
+    if document is None:
+        raise HTTPException(
+            404, "Document not found.", headers={"Cache-Control": "no-store"}
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+    return document

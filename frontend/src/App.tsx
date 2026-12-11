@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import './App.css'
 import ProjectExplorer from './ProjectExplorer'
+import DocumentUpload from './DocumentUpload'
 
 const CSRF_HEADER = 'X-CSRF-Token'
 const ACTIVITY_INTERVAL = 60_000
@@ -9,6 +10,7 @@ const ACTIVITY_INTERVAL = 60_000
 type Profile = {
   display_name: string
   email: string
+  role: 'employee' | 'curator'
 }
 
 type Session = {
@@ -181,6 +183,9 @@ function App() {
             </button>
           </div>
           <ProjectExplorer />
+          {activeSession.profile.role === 'curator' && (
+            <DocumentUpload csrfToken={activeSession.csrfToken} />
+          )}
         </>
       )}
     </main>

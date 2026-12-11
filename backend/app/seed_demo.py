@@ -33,6 +33,34 @@ def main() -> None:
             )
         ravi_id = connection.execute("SELECT id FROM users WHERE email = %s", (DEMO_EMAIL,)).fetchone()[0]
         maya_id = connection.execute("SELECT id FROM users WHERE email = %s", (SECOND_DEMO_EMAIL,)).fetchone()[0]
+
+        connection.execute(
+            """
+            UPDATE users
+            SET role = CASE WHEN id = %s THEN 'curator' ELSE 'employee' END
+            WHERE id IN (%s, %s)
+            """,
+            (maya_id, maya_id, ravi_id),
+        )
+        connection.execute(
+            """
+            INSERT INTO access_groups (name)
+            VALUES ('Finance'), ('Engineering')
+            ON CONFLICT (name) DO NOTHING
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO access_group_memberships (user_id, group_id)
+            SELECT membership.user_id, g.id
+            FROM (VALUES (%s, 'Finance'), (%s, 'Engineering'))
+                 AS membership(user_id, group_name)
+            JOIN access_groups AS g ON g.name = membership.group_name
+            ON CONFLICT (user_id, group_id) DO NOTHING
+            """,
+            (maya_id, ravi_id),
+        )
+
         team = connection.execute(
             "SELECT id FROM teams WHERE name = %s ORDER BY id LIMIT 1", (TEAM_NAME,)
         ).fetchone()
