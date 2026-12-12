@@ -212,3 +212,44 @@ def get_document(
 
     response.headers["Cache-Control"] = "no-store"
     return document
+
+@router.get("/documents/{document_id}/status")
+def get_document_status(
+    document_id: int,
+    response: Response,
+    session: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+):
+    viewer = require_current_user(session)
+    no_store = {"Cache-Control": "no-store"}
+
+    try:
+        with connect_database() as connection:
+            row = connection.execute(
+                """
+                SELECT status, failure_reason
+                FROM documents
+                WHERE id = %s AND uploaded_by = %s
+                """,
+                (document_id, viewer.id),
+            ).fetchone()
+    except (psycopg.OperationalError, psycopg.errors.QueryCanceled) as exc:
+        raise HTTPException(
+            503, "Processing status temporarily unavailable.", headers=no_store
+        ) from exc
+
+    if row is None:
+        raise HTTPException(404, "Document not found.", headers=no_store)
+
+    status, failure_reason = row
+    failure_message = None
+    if status == "failed":
+        if failure_reason == "no_extractable_text":
+            failure_message = (
+                "We couldn't extract any text from this PDF. "
+                "Please upload a PDF with selectable text."
+            )
+        else:
+            failure_message = "We couldn't process this PDF. Please try again."
+
+    response.headers.update(no_store)
+    return {"status": status, "failure_message": failure_message}

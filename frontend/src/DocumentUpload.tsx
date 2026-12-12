@@ -4,7 +4,16 @@ import type { FormEvent } from 'react'
 type Option = { id: number; name: string }
 type Options = { groups: Option[]; projects: Option[] }
 type ProjectPage = { items: Option[]; total: number }
-type UploadedDocument = { id: number; title: string; status: 'pending' }
+type DocumentStatus = 'pending' | 'extracted' | 'ready' | 'failed'
+type UploadStatus = { status: DocumentStatus; failure_message?: string | null }
+type UploadedDocument = UploadStatus & { id: number; title: string }
+
+const STATUS_LABELS: Record<DocumentStatus, string> = {
+  pending: 'Processing…',
+  extracted: 'Extracted · waiting for indexing',
+  ready: 'Ready',
+  failed: 'Processing failed.',
+}
 
 async function loadProjects(signal: AbortSignal): Promise<Option[]> {
   const projects: Option[] = []
@@ -35,6 +44,8 @@ export default function DocumentUpload({ csrfToken }: { csrfToken: string }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [document, setDocument] = useState<UploadedDocument | null>(null)
+  const [statusError, setStatusError] = useState('')
+  const pendingDocumentId = document?.status === 'pending' ? document.id : null
 
   useEffect(() => {
     const controller = new AbortController()
@@ -50,6 +61,54 @@ export default function DocumentUpload({ csrfToken }: { csrfToken: string }) {
     return () => controller.abort()
   }, [loadAttempt])
 
+    useEffect(() => {
+    if (pendingDocumentId === null) return
+
+    const controller = new AbortController()
+    let timer: number | undefined
+
+    async function pollStatus() {
+      try {
+        const response = await fetch(`/api/v1/documents/${pendingDocumentId}/status`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted) return
+
+        if (response.status === 401) {
+          setStatusError('Your session ended. Sign in to check processing status.')
+          return
+        }
+        if (response.status === 404) {
+          setStatusError('Processing status is unavailable for this upload.')
+          return
+        }
+        if (!response.ok) throw new Error('Status request failed.')
+
+        const result: UploadStatus = await response.json()
+        if (controller.signal.aborted) return
+
+        setStatusError('')
+        setDocument((current) => (
+          current?.id === pendingDocumentId ? { ...current, ...result } : current
+        ))
+        if (result.status !== 'pending') return
+      } catch {
+        if (controller.signal.aborted) return
+        setStatusError('Couldn’t check processing status. Retrying…')
+      }
+
+      timer = window.setTimeout(() => void pollStatus(), 2_000)
+    }
+
+    void pollStatus()
+
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [pendingDocumentId])
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!options || busy) return
@@ -58,6 +117,7 @@ export default function DocumentUpload({ csrfToken }: { csrfToken: string }) {
     const data = new FormData(form)
     if (data.get('project_id') === '') data.delete('project_id')
     setDocument(null)
+    setStatusError('')
     setError('')
 
     if (restricted && !data.has('group_ids')) {
@@ -155,7 +215,11 @@ export default function DocumentUpload({ csrfToken }: { csrfToken: string }) {
         </fieldset>
       </form>
       {error && <p role="alert">{error}</p>}
-      {document && <p role="status">“{document.title}” was uploaded and is pending processing.</p>}
+      {document && (
+        <p role="status">
+          “{document.title}” · {statusError || document.failure_message || STATUS_LABELS[document.status]}
+        </p>
+      )}
     </section>
   )
 }
