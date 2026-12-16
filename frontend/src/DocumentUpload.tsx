@@ -45,7 +45,8 @@ export default function DocumentUpload({ csrfToken }: { csrfToken: string }) {
   const [error, setError] = useState('')
   const [document, setDocument] = useState<UploadedDocument | null>(null)
   const [statusError, setStatusError] = useState('')
-  const pendingDocumentId = document?.status === 'pending' ? document.id : null
+  const processingDocumentId = document?.status === 'pending' || document?.status === 'extracted'
+    ? document.id : null
 
   useEffect(() => {
     const controller = new AbortController()
@@ -62,14 +63,14 @@ export default function DocumentUpload({ csrfToken }: { csrfToken: string }) {
   }, [loadAttempt])
 
     useEffect(() => {
-    if (pendingDocumentId === null) return
+    if (processingDocumentId === null) return
 
     const controller = new AbortController()
     let timer: number | undefined
 
     async function pollStatus() {
       try {
-        const response = await fetch(`/api/v1/documents/${pendingDocumentId}/status`, {
+        const response = await fetch(`/api/v1/documents/${processingDocumentId}/status`, {
           cache: 'no-store',
           signal: controller.signal,
         })
@@ -90,9 +91,9 @@ export default function DocumentUpload({ csrfToken }: { csrfToken: string }) {
 
         setStatusError('')
         setDocument((current) => (
-          current?.id === pendingDocumentId ? { ...current, ...result } : current
+          current?.id === processingDocumentId ? { ...current, ...result } : current
         ))
-        if (result.status !== 'pending') return
+        if (result.status === 'ready' || result.status === 'failed') return
       } catch {
         if (controller.signal.aborted) return
         setStatusError('Couldn’t check processing status. Retrying…')
@@ -107,7 +108,7 @@ export default function DocumentUpload({ csrfToken }: { csrfToken: string }) {
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [pendingDocumentId])
+  }, [processingDocumentId])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()

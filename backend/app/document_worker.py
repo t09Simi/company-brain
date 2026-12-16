@@ -1,6 +1,7 @@
 import logging
 from dataclasses import asdict
 from time import sleep
+import os
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -8,7 +9,7 @@ from psycopg.types.json import Jsonb
 from app.db import connect_database
 from app.pdf_chunking import PdfChunk, build_chunks
 from app.pdf_extraction import ExtractedPage, extract_pdf_pages
-
+from app.indexing import process_next_indexing_document
 
 logger = logging.getLogger(__name__)
 POLL_INTERVAL_SECONDS = 2
@@ -121,11 +122,14 @@ def process_next_document() -> bool:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    logger.info("Document worker started")
+    indexing_enabled = bool(os.environ.get("OPENAI_API_KEY", "").strip())
+    logger.info("Document worker started; indexing enabled: %s", indexing_enabled)
 
     while True:
         try:
-            if process_next_document():
+            extracted = process_next_document()
+            indexed = indexing_enabled and process_next_indexing_document()
+            if extracted or indexed:
                 continue
         except psycopg.Error as exc:
             logger.error("Database operation failed (%s). Retrying.", type(exc).__name__)

@@ -242,12 +242,16 @@ def get_document_status(
 
     status, failure_reason = row
     failure_message = None
-    if status == "failed":
+    if status == "extracted" and failure_reason == "indexing_retry":
+        failure_message = "Text extracted. Indexing will retry shortly."
+    elif status == "failed":
         if failure_reason == "no_extractable_text":
             failure_message = (
-                "We couldn't extract any text from this PDF. "
-                "Please upload a PDF with selectable text."
-            )
+            "We couldn't extract any text from this PDF. "
+            "Please upload a PDF with selectable text."
+        )
+        elif failure_reason == "indexing_failed":
+            failure_message = "Text extracted, but indexing failed."
         else:
             failure_message = "We couldn't process this PDF. Please try again."
 
