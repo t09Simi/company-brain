@@ -5,7 +5,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from app.db import connect_database
-from app.projects import VISIBLE
+from app.access import DOCUMENT_VISIBLE
 
 
 RETRIEVE_CHUNKS_SQL = sql.SQL("""
@@ -18,33 +18,11 @@ RETRIEVE_CHUNKS_SQL = sql.SQL("""
         c.embedding <=> %(query_embedding)s::vector(1536) AS distance
     FROM document_chunks AS c
     JOIN documents AS d ON d.id = c.document_id
-    WHERE d.status = 'ready'
+    WHERE {document_visible}
       AND c.embedding IS NOT NULL
-      AND (
-          d.classification = 'company'
-          OR (
-              d.classification = 'restricted'
-              AND EXISTS (
-                  SELECT 1
-                  FROM document_group_grants AS g
-                  JOIN access_group_memberships AS m ON m.group_id = g.group_id
-                  WHERE g.document_id = d.id
-                    AND m.user_id = %(viewer_id)s
-              )
-          )
-      )
-      AND (
-          d.project_id IS NULL
-          OR EXISTS (
-              SELECT 1
-              FROM projects AS p
-              WHERE p.id = d.project_id
-                AND {project_visible}
-          )
-      )
     ORDER BY distance ASC, c.document_id ASC, c.ordinal ASC
     LIMIT %(limit)s
-""").format(project_visible=VISIBLE)
+""").format(document_visible=DOCUMENT_VISIBLE)
 
 
 def retrieve_chunks(

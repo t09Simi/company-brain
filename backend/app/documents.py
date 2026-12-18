@@ -10,7 +10,8 @@ from psycopg.rows import dict_row
 from app.auth import SESSION_COOKIE, require_current_user, require_session_write
 from app.db import connect_database
 from app.pdf_validation import validate_pdf
-from app.projects import VISIBLE
+from app.audit import record_access_unavailable
+from app.access import DOCUMENT_VISIBLE, PROJECT_VISIBLE
 
 router = APIRouter()
 
@@ -120,7 +121,7 @@ def check_upload_references(
                 FROM projects AS p
                 WHERE p.id = %(project_id)s AND {visible}
                 """
-            ).format(visible=VISIBLE),
+            ).format(visible=PROJECT_VISIBLE),
             {"project_id": project_id, "viewer_id": curator_id},
         )
         if cursor.fetchone() is None:
@@ -168,31 +169,8 @@ def get_document(
                d.project_id, d.created_at
         FROM documents AS d
         WHERE d.id = %(document_id)s
-          AND d.status = 'ready'
-          AND (
-              d.classification = 'company'
-              OR (
-                  d.classification = 'restricted'
-                  AND EXISTS (
-                      SELECT 1
-                      FROM document_group_grants AS g
-                      JOIN access_group_memberships AS m
-                        ON m.group_id = g.group_id
-                      WHERE g.document_id = d.id
-                        AND m.user_id = %(viewer_id)s
-                  )
-              )
-          )
-          AND (
-              d.project_id IS NULL
-              OR EXISTS (
-                  SELECT 1
-                  FROM projects AS p
-                  WHERE p.id = d.project_id
-                    AND {visible}
-              )
-          )
-    """).format(visible=VISIBLE)
+          AND {document_visible}
+    """).format(document_visible=DOCUMENT_VISIBLE)
 
     try:
         with connect_database() as connection:
@@ -206,8 +184,15 @@ def get_document(
         raise HTTPException(503, "Document temporarily unavailable.") from exc
 
     if document is None:
+        request_id = record_access_unavailable(
+            actor_user_id=viewer.id,
+            action="document.metadata.read",
+            resource_id=str(document_id),
+        )
         raise HTTPException(
-            404, "Document not found.", headers={"Cache-Control": "no-store"}
+            404,
+            "Document not found.",
+            headers={"Cache-Control": "no-store", "X-Request-ID": request_id},
         )
 
     response.headers["Cache-Control"] = "no-store"
@@ -257,3 +242,55 @@ def get_document_status(
 
     response.headers.update(no_store)
     return {"status": status, "failure_message": failure_message}
+
+@router.get("/documents/{document_id}/chunks/{ordinal}")
+def get_source_preview(
+    document_id: int,
+    ordinal: int,
+    response: Response,
+    session: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+):
+    viewer = require_current_user(session)
+    no_store = {"Cache-Control": "no-store"}
+
+    statement = sql.SQL("""
+        SELECT d.id AS document_id, d.title AS document_title,
+               c.ordinal, c.text AS excerpt, c.page_spans
+        FROM document_chunks AS c
+        JOIN documents AS d ON d.id = c.document_id
+        WHERE d.id = %(document_id)s
+          AND c.ordinal = %(ordinal)s
+          AND {document_visible}
+    """).format(document_visible=DOCUMENT_VISIBLE)
+
+    try:
+        with connect_database() as connection:
+            with connection.cursor(row_factory=dict_row) as cursor:
+                cursor.execute(
+                    statement,
+                    {
+                        "document_id": document_id,
+                        "ordinal": ordinal,
+                        "viewer_id": viewer.id,
+                    },
+                )
+                preview = cursor.fetchone()
+    except (psycopg.OperationalError, psycopg.errors.QueryCanceled) as exc:
+        raise HTTPException(
+            503, "Source preview temporarily unavailable.", headers=no_store
+        ) from exc
+
+    if preview is None:
+        request_id = record_access_unavailable(
+            actor_user_id=viewer.id,
+            action="document.preview.read",
+            resource_id=f"{document_id}:{ordinal}",
+        )
+        raise HTTPException(
+            404,
+            "Source not found.",
+            headers={**no_store, "X-Request-ID": request_id},
+        )
+
+    response.headers.update(no_store)
+    return preview

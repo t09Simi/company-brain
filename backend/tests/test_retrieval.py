@@ -95,3 +95,73 @@ def test_retrieval_ranks_only_ready_chunks_the_viewer_can_read(migration_schema)
         (company_id, 2),
         (company_id, 1),
     ]
+    assert [hit["text"] for hit in maya_hits] == [
+        "Finance passage two.",
+        "Finance passage one.",
+    ]
+    assert [hit["text"] for hit in ravi_hits] == [
+        "Company passage two.",
+        "Company passage one.",
+    ]
+
+def test_retrieval_applies_project_visibility_before_limit(migration_schema):
+    db = migration_schema
+    command.upgrade(Config("alembic.ini"), "head")
+    seed_demo()
+
+    maya_id, = db.execute(
+        "SELECT id FROM users WHERE email = %s", (SECOND_DEMO_EMAIL,)
+    ).fetchone()
+    ravi_id, = db.execute(
+        "SELECT id FROM users WHERE email = %s", (DEMO_EMAIL,)
+    ).fetchone()
+
+    def insert_document_with_chunk(project_slug, text, embedding):
+        document_id, = db.execute(
+            """
+            INSERT INTO documents
+                (title, classification, status, uploaded_by, project_id)
+            SELECT %s, 'company', 'ready', %s, p.id
+            FROM projects AS p
+            WHERE p.slug = %s
+            RETURNING id
+            """,
+            (text, maya_id, project_slug),
+        ).fetchone()
+
+        db.execute(
+            """
+            INSERT INTO document_chunks
+                (document_id, ordinal, text, page_spans, embedding)
+            VALUES (%s, 1, %s, %s, %s::vector)
+            """,
+            (
+                document_id,
+                text,
+                Jsonb([{"page_number": 1, "start": 0, "end": len(text)}]),
+                json.dumps(embedding),
+            ),
+        )
+        return document_id
+
+    query_embedding = fixed_vector(1.0, 0.0)
+    private_document_id = insert_document_with_chunk(
+        "cb-demo-risk-planning",
+        "Risk planning passage.",
+        query_embedding,
+    )
+    visible_document_id = insert_document_with_chunk(
+        "cb-demo-onboarding-ai",
+        "Onboarding passage.",
+        fixed_vector(1.0, 1.0),
+    )
+
+    maya_hits = retrieve_chunks(
+        viewer_id=maya_id, query_embedding=query_embedding, limit=1
+    )
+    ravi_hits = retrieve_chunks(
+        viewer_id=ravi_id, query_embedding=query_embedding, limit=1
+    )
+
+    assert [hit["document_id"] for hit in maya_hits] == [private_document_id]
+    assert [hit["document_id"] for hit in ravi_hits] == [visible_document_id]

@@ -9,17 +9,11 @@ from pydantic import BaseModel
 
 from app.auth import CurrentUser, require_current_user
 from app.db import connect_database
+from app.access import DOCUMENT_VISIBLE, PROJECT_IS_MEMBER, PROJECT_VISIBLE
 
 router = APIRouter()
 Viewer = Annotated[CurrentUser, Depends(require_current_user)]
 Selections = Annotated[list[str] | None, Query()]
-IS_MEMBER = sql.SQL("""
-    EXISTS (
-        SELECT 1 FROM project_memberships AS m
-        WHERE m.project_id = p.id AND m.user_id = %(viewer_id)s
-    )
-""")
-VISIBLE = sql.SQL("(p.visibility = 'company' OR {})").format(IS_MEMBER)
 SUMMARY = sql.SQL("p.id, p.name, p.description, p.vertical, p.status")
 
 
@@ -38,12 +32,18 @@ class ProjectPage(BaseModel):
     page_size: int
 
 
+class ProjectDocument(BaseModel):
+    id: int
+    title: str
+
+
 class ProjectDetail(ProjectSummary):
     team: str
     lead: str | None
     required_skills: list[str]
     preferred_skills: list[str]
     technologies: list[str]
+    documents: list[ProjectDocument]
 
 
 class ProjectFilters(BaseModel):
@@ -79,7 +79,7 @@ def list_projects(
     page_size: Annotated[int, Query(ge=1, le=100)] = 10,
 ) -> ProjectPage:
     parameters = {"viewer_id": viewer.id}
-    conditions = [VISIBLE]
+    conditions = [PROJECT_VISIBLE]
     if q.strip():
         conditions.append(sql.SQL("""
             (strpos(lower(p.name), lower(%(q)s)) > 0
@@ -151,12 +151,29 @@ def project_details(project_id: int, response: Response, viewer: Viewer) -> Proj
                         SELECT t.name FROM project_technologies AS pt
                         JOIN technologies AS t ON t.id = pt.technology_id
                         WHERE pt.project_id = p.id ORDER BY t.name
-                    ) AS technologies
+                    ) AS technologies,
+                    (
+                        SELECT COALESCE(
+                            jsonb_agg(
+                                jsonb_build_object('id', d.id, 'title', d.title)
+                                ORDER BY lower(d.title), d.id
+                            ),
+                            '[]'::jsonb
+                        )
+                        FROM documents AS d
+                        WHERE d.project_id = p.id
+                          AND {document_visible}
+                    ) AS documents
                 FROM projects AS p
                 JOIN teams AS team ON team.id = p.team_id
                 JOIN users AS lead ON lead.id = p.lead_user_id
                 WHERE p.id = %(project_id)s AND {visible}
-            """).format(columns=SUMMARY, member=IS_MEMBER, visible=VISIBLE),
+            """).format(
+                columns=SUMMARY,
+                member=PROJECT_IS_MEMBER,
+                visible=PROJECT_VISIBLE,
+                document_visible=DOCUMENT_VISIBLE,
+            ),
             {"viewer_id": viewer.id, "project_id": project_id},
         )
         project = cursor.fetchone()
@@ -185,7 +202,7 @@ def project_filters(response: Response, viewer: Viewer) -> ProjectFilters:
                 ) AS verticals, ARRAY(
                     SELECT DISTINCT status FROM visible ORDER BY status
                 ) AS statuses
-            """).format(VISIBLE),
+            """).format(PROJECT_VISIBLE),
             {"viewer_id": viewer.id},
         )
         filters = ProjectFilters.model_validate(cursor.fetchone())
