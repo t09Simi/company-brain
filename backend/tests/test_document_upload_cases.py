@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.seed_demo import DEMO_EMAIL, DEMO_PASSWORD, SECOND_DEMO_EMAIL, main as seed_demo
+from psycopg.types.json import Jsonb
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("RUN_POSTGRES_TESTS") != "1",
@@ -318,3 +319,144 @@ def test_upload_options_are_curator_only(demo_database, curator, employee):
             {"id": finance_id, "name": "Finance"},
         ]
     }
+
+def test_project_details_lists_only_ready_documents_the_viewer_can_read(
+    demo_database, curator, employee, valid_pdf
+):
+    db, finance_id = demo_database
+    maya, token = curator
+    ravi, _ = employee
+    project_id, = db.execute(
+        "SELECT id FROM projects WHERE slug = 'cb-demo-onboarding-ai'"
+    ).fetchone()
+    url = f"/api/v1/projects/{project_id}"
+
+    company = upload_pdf(
+        maya, valid_pdf, "Company guide", token, project_id=project_id
+    )
+    finance = upload_pdf(
+        maya,
+        valid_pdf,
+        "Finance guide",
+        token,
+        project_id=project_id,
+        classification="restricted",
+        group_ids=finance_id,
+    )
+    assert company.status_code == 201, company.text
+    assert finance.status_code == 201, finance.text
+    company_id = company.json()["id"]
+    finance_document_id = finance.json()["id"]
+
+    pending = maya.get(url)
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["documents"] == []
+
+    db.execute(
+        "UPDATE documents SET status = 'ready' WHERE id IN (%s, %s)",
+        (company_id, finance_document_id),
+    )
+
+    ravi_result = ravi.get(url)
+    maya_result = maya.get(url)
+    assert ravi_result.status_code == 200, ravi_result.text
+    assert maya_result.status_code == 200, maya_result.text
+
+    company_entry = {"id": company_id, "title": "Company guide"}
+    assert ravi_result.json()["documents"] == [company_entry]
+    assert maya_result.json()["documents"] == [
+        company_entry,
+        {"id": finance_document_id, "title": "Finance guide"},
+    ]
+
+def test_saved_source_preview_returns_404_after_group_membership_is_revoked(
+    demo_database, curator, employee, valid_pdf
+):
+    db, finance_id = demo_database
+    maya, token = curator
+    ravi, _ = employee
+    project_id, = db.execute(
+        "SELECT id FROM projects WHERE slug = 'cb-demo-onboarding-ai'"
+    ).fetchone()
+
+    uploaded = upload_pdf(
+        maya, valid_pdf, "Finance guide", token,
+        project_id=project_id, classification="restricted", group_ids=finance_id,
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()["id"]
+
+    excerpt = "Fictional Finance excerpt."
+    page_spans = [{"page_number": 1, "start": 0, "end": len(excerpt)}]
+    db.execute(
+        """
+        INSERT INTO document_chunks (document_id, ordinal, text, page_spans)
+        VALUES (%s, 1, %s, %s)
+        """,
+        (document_id, excerpt, Jsonb(page_spans)),
+    )
+    db.execute("UPDATE documents SET status = 'ready' WHERE id = %s", (document_id,))
+
+    saved_url = f"{DOCUMENTS_URL}/{document_id}/chunks/1"
+    before = maya.get(saved_url)
+    assert before.status_code == 200, before.text
+    assert before.headers["Cache-Control"] == "no-store"
+    assert before.json() == {
+        "document_id": document_id,
+        "document_title": "Finance guide",
+        "ordinal": 1,
+        "excerpt": excerpt,
+        "page_spans": page_spans,
+    }
+
+    missing = maya.get(f"{DOCUMENTS_URL}/{document_id}/chunks/2")
+    denied = ravi.get(saved_url)
+    assert missing.status_code == denied.status_code == 404
+    assert missing.json() == denied.json() == {"detail": "Source not found."}
+
+    revoked = db.execute(
+        """
+        DELETE FROM access_group_memberships
+        WHERE group_id = %s AND user_id = (SELECT id FROM users WHERE email = %s)
+        """,
+        (finance_id, SECOND_DEMO_EMAIL),
+    )
+    assert revoked.rowcount == 1
+
+    assert maya.get(f"/api/v1/projects/{project_id}").status_code == 200
+    after = maya.get(saved_url)
+    assert after.status_code == 404
+    assert after.json() == missing.json()
+    assert after.headers["Cache-Control"] == "no-store"
+
+    metadata_denied = ravi.get(f"{DOCUMENTS_URL}/{document_id}")
+    assert metadata_denied.status_code == 404
+
+    actor_ids = dict(db.execute("SELECT email, id FROM users").fetchall())
+    expected_events = [
+        (missing, SECOND_DEMO_EMAIL, "document.preview.read", f"{document_id}:2"),
+        (denied, DEMO_EMAIL, "document.preview.read", f"{document_id}:1"),
+        (after, SECOND_DEMO_EMAIL, "document.preview.read", f"{document_id}:1"),
+        (metadata_denied, DEMO_EMAIL, "document.metadata.read", str(document_id)),
+    ]
+
+    for response, email, action, resource_id in expected_events:
+        request_id = response.headers["X-Request-ID"]
+        (event, created_at), = db.execute(
+            """
+            SELECT to_jsonb(a) - 'id' - 'created_at', a.created_at
+            FROM audit_events AS a
+            WHERE a.request_id = %s::uuid
+            """,
+            (request_id,),
+        ).fetchall()
+        assert created_at is not None
+        assert event == {
+            "actor_user_id": actor_ids[email],
+            "action": action,
+            "resource_id": resource_id,
+            "outcome": "unavailable",
+            "request_id": request_id,
+        }
+
+    assert db.execute("SELECT count(*) FROM audit_events").fetchone() == (4,)

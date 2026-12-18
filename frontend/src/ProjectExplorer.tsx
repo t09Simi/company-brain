@@ -19,6 +19,7 @@ type Detail = Project & {
   required_skills: string[]
   preferred_skills: string[]
   technologies: string[]
+  documents: { id: number; title: string }[]
 }
 type Resource<T> = { url: string; data: T } | { url: string; status: number }
 
@@ -73,6 +74,18 @@ function ProjectDetails({ id }: { id: string }) {
             <dt>Preferred skills</dt><dd>{result.data.preferred_skills.join(', ') || 'None listed'}</dd>
             <dt>Technologies</dt><dd>{result.data.technologies.join(', ') || 'None listed'}</dd>
           </dl>
+            <h3>Documents</h3>
+          {result.data.documents.length === 0 ? (
+            <p>No documents available.</p>
+          ) : (
+            <ul>
+              {result.data.documents.map((document) => (
+                <li key={document.id}>
+                  <a href={`${API}/documents/${document.id}`}>{document.title}</a>
+                </li>
+              ))}
+            </ul>
+          )}
         </>
       )}
     </section>
