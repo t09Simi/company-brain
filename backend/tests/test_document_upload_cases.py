@@ -1,5 +1,5 @@
 """Additional CB-06 upload and metadata checks."""
-
+import json
 import os
 
 import pymupdf
@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.seed_demo import DEMO_EMAIL, DEMO_PASSWORD, SECOND_DEMO_EMAIL, main as seed_demo
+from app import answers, knowledge
+from app.answer_provider import AnswerProviderError
 from psycopg.types.json import Jsonb
 
 pytestmark = pytest.mark.skipif(
@@ -18,6 +20,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 DOCUMENTS_URL = "/api/v1/documents"
+ASK_URL = "/api/v1/knowledge/ask"
 OPTIONS_URL = "/api/v1/document-upload-options"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
@@ -460,3 +463,422 @@ def test_saved_source_preview_returns_404_after_group_membership_is_revoked(
         }
 
     assert db.execute("SELECT count(*) FROM audit_events").fetchone() == (4,)
+
+def test_answer_provider_receives_only_authorized_excerpts(demo_database):
+    from app.answers import answer_question
+
+    db, finance_group_id = demo_database
+    user_ids = dict(db.execute("SELECT email, id FROM users").fetchall())
+    ravi_id = user_ids[DEMO_EMAIL]
+    maya_id = user_ids[SECOND_DEMO_EMAIL]
+
+    company_excerpt = "Company onboarding starts on Monday."
+    finance_marker = "CB10-FINANCE-7F42"
+    finance_excerpt = f"Finance onboarding starts on Friday. {finance_marker}"
+
+    query_vector = [1.0, 0.0] + [0.0] * 1534
+    company_vector = [1.0, 0.01] + [0.0] * 1534
+
+    documents = [
+        ("Company guide", "company", company_excerpt, company_vector),
+        ("Finance guide", "restricted", finance_excerpt, query_vector),
+    ]
+
+    for title, classification, excerpt, vector in documents:
+        (document_id,) = db.execute(
+            """
+            INSERT INTO documents (title, classification, status, uploaded_by)
+            VALUES (%s, %s, 'ready', %s)
+            RETURNING id
+            """,
+            (title, classification, maya_id),
+        ).fetchone()
+
+        if classification == "restricted":
+            db.execute(
+                """
+                INSERT INTO document_group_grants (document_id, group_id)
+                VALUES (%s, %s)
+                """,
+                (document_id, finance_group_id),
+            )
+
+        db.execute(
+            """
+            INSERT INTO document_chunks
+                (document_id, ordinal, text, page_spans, embedding)
+            VALUES (%s, 1, %s, %s, %s::vector)
+            """,
+            (
+                document_id,
+                excerpt,
+                Jsonb([{"page_number": 1, "start": 0, "end": len(excerpt)}]),
+                json.dumps(vector),
+            ),
+        )
+
+    def fixed_embeddings(texts):
+        return [query_vector.copy() for _ in texts]
+
+    provider_requests = []
+
+    def capture_generation(**request):
+        provider_requests.append(json.dumps(request))
+        return {
+            "answer": "The guide gives an onboarding date.",
+            "citations": [
+                source["source_id"] for source in request["sources"][:1]
+            ],
+        }
+
+    for viewer_id in (ravi_id, maya_id):
+        answer_question(
+            viewer_id=viewer_id,
+            question="When does onboarding start?",
+            limit=1,
+            embed=fixed_embeddings,
+            generate=capture_generation,
+        )
+
+    assert len(provider_requests) == 2
+    ravi_payload, maya_payload = provider_requests
+
+    ravi_sources = json.loads(ravi_payload)["sources"]
+    assert [source["text"] for source in ravi_sources] == [company_excerpt]
+    assert finance_marker not in ravi_payload
+
+    maya_sources = json.loads(maya_payload)["sources"]
+    assert [source["text"] for source in maya_sources] == [finance_excerpt]
+
+def test_answer_is_withheld_when_access_is_revoked_during_generation(
+    demo_database, curator, valid_pdf
+):
+    from app.answers import answer_question
+
+    db, finance_group_id = demo_database
+    maya, token = curator
+    (maya_id,) = db.execute(
+        "SELECT id FROM users WHERE email = %s",
+        (SECOND_DEMO_EMAIL,),
+    ).fetchone()
+
+    company_excerpt = "Company onboarding starts on Monday."
+    finance_excerpt = "The Finance onboarding session is on Friday."
+    query_vector = [1.0] + [0.0] * 1535
+
+    documents = [
+        ("Company guide", company_excerpt, {}),
+        (
+            "Finance guide",
+            finance_excerpt,
+            {"classification": "restricted", "group_ids": finance_group_id},
+        ),
+    ]
+
+    for title, excerpt, fields in documents:
+        uploaded = upload_pdf(maya, valid_pdf, title, token, **fields)
+        assert uploaded.status_code == 201, uploaded.text
+        document_id = uploaded.json()["id"]
+
+        db.execute(
+            """
+            INSERT INTO document_chunks
+                (document_id, ordinal, text, page_spans, embedding)
+            VALUES (%s, 1, %s, %s, %s::vector)
+            """,
+            (
+                document_id,
+                excerpt,
+                Jsonb([{"page_number": 1, "start": 0, "end": len(excerpt)}]),
+                json.dumps(query_vector),
+            ),
+        )
+        db.execute(
+            "UPDATE documents SET status = 'ready' WHERE id = %s",
+            (document_id,),
+        )
+
+    def generate(*, question, sources):
+        source_ids_by_text = {
+            source["text"]: source["source_id"] for source in sources
+        }
+        assert set(source_ids_by_text) == {company_excerpt, finance_excerpt}
+
+        revoked = db.execute(
+            """
+            DELETE FROM access_group_memberships
+            WHERE user_id = %s AND group_id = %s
+            RETURNING user_id, group_id
+            """,
+            (maya_id, finance_group_id),
+        ).fetchall()
+        assert revoked == [(maya_id, finance_group_id)]
+
+        return {
+            "answer": "Onboarding starts Monday. The Finance session is Friday.",
+            "citations": [source_ids_by_text[company_excerpt]],
+        }
+
+    result = answer_question(
+        viewer_id=maya_id,
+        question="When does onboarding start?",
+        limit=2,
+        embed=lambda texts: [query_vector],
+        generate=generate,
+    )
+
+    assert result == {
+        "status": "access_revoked",
+        "answer": None,
+        "citations": [],
+    }
+
+@pytest.fixture
+def answer_calls(monkeypatch):
+    calls = []
+    monkeypatch.setenv("OPENAI_API_KEY", "cb10-test-key")
+
+    def fake_answer_question(**kwargs):
+        calls.append(kwargs)
+        return {
+            "status": "insufficient_evidence",
+            "answer": None,
+            "citations": [],
+        }
+
+    monkeypatch.setattr(answers, "answer_question", fake_answer_question)
+    return calls
+
+
+def test_ask_requires_a_signed_in_viewer(answer_calls, demo_database):
+    with TestClient(app) as anonymous:
+        response = anonymous.post(ASK_URL, json={"question": "When is onboarding?"})
+
+    assert response.status_code == 401, response.text
+    assert answer_calls == []
+
+
+def test_ask_uses_the_session_viewer_id(answer_calls, demo_database, employee):
+    db, _ = demo_database
+    ravi, csrf_token = employee
+    user_ids = dict(db.execute("SELECT email, id FROM users").fetchall())
+    question = "When is onboarding?"
+
+    response = ravi.post(
+        ASK_URL,
+        headers={"X-CSRF-Token": csrf_token},
+        json={"question": question, "viewer_id": user_ids[SECOND_DEMO_EMAIL]},
+    )
+
+    assert response.status_code == 200, response.text
+    (call,) = answer_calls
+    assert call["viewer_id"] == user_ids[DEMO_EMAIL]
+    assert call["question"] == question
+
+
+@pytest.mark.parametrize("csrf_source", ["missing", "different_session"])
+def test_ask_rejects_invalid_csrf_before_answering(
+    answer_calls, employee, curator, csrf_source
+):
+    ravi, _ = employee
+    _, maya_token = curator
+    headers = (
+        {"X-CSRF-Token": maya_token}
+        if csrf_source == "different_session"
+        else {}
+    )
+
+    response = ravi.post(
+        ASK_URL,
+        headers=headers,
+        json={"question": "When is onboarding?"},
+    )
+
+    assert response.status_code == 403, response.text
+    assert answer_calls == []
+
+def test_ask_project_scope_reaches_retrieval(monkeypatch, demo_database, employee):
+    db, _ = demo_database
+    ravi, csrf_token = employee
+    (ravi_id,) = db.execute(
+        "SELECT id FROM users WHERE email = %s",
+        (DEMO_EMAIL,),
+    ).fetchone()
+    (project_id,) = db.execute(
+        "SELECT id FROM projects WHERE slug = %s",
+        ("cb-demo-onboarding-ai",),
+    ).fetchone()
+
+    question = "When is onboarding?"
+    query_embedding = [1.0] + [0.0] * 1535
+    retrieval_calls = []
+
+    def embed(texts):
+        assert texts == [question]
+        return [query_embedding]
+
+    def retrieve(**kwargs):
+        retrieval_calls.append(kwargs)
+        return []
+
+    def unexpected_generate(**kwargs):
+        raise AssertionError("Generation ran without retrieved evidence")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "cb10-test-key")
+    monkeypatch.setattr(knowledge, "embed_texts", embed)
+    monkeypatch.setattr(answers, "retrieve_chunks", retrieve)
+    monkeypatch.setattr(knowledge, "generate_answer", unexpected_generate)
+
+    response = ravi.post(
+        ASK_URL,
+        headers={"X-CSRF-Token": csrf_token},
+        json={"question": question, "project_id": project_id},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "status": "insufficient_evidence",
+        "answer": None,
+        "citations": [],
+    }
+
+    (call,) = retrieval_calls
+    assert call["viewer_id"] == ravi_id
+    assert call["project_id"] == project_id
+    assert call["query_embedding"] == query_embedding
+
+
+def test_ask_project_scope_hides_unavailable_projects(
+    monkeypatch, demo_database, employee
+):
+    db, _ = demo_database
+    ravi, csrf_token = employee
+    (hidden_project_id,) = db.execute(
+        "SELECT id FROM projects WHERE slug = %s",
+        ("cb-demo-risk-planning",),
+    ).fetchone()
+    (missing_project_id,) = db.execute(
+        "SELECT max(id) + 1 FROM projects"
+    ).fetchone()
+
+    def unexpected_embed(texts):
+        raise AssertionError("Embedding ran for an unavailable project")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "cb10-test-key")
+    monkeypatch.setattr(knowledge, "embed_texts", unexpected_embed)
+
+    responses = [
+        ravi.post(
+            ASK_URL,
+            headers={"X-CSRF-Token": csrf_token},
+            json={"question": "When is onboarding?", "project_id": project_id},
+        )
+        for project_id in (hidden_project_id, missing_project_id)
+    ]
+
+    assert [response.status_code for response in responses] == [404, 404]
+    assert responses[0].json() == responses[1].json() == {
+        "detail": "Project unavailable"
+    }
+
+def test_ask_citation_opens_source_preview(
+    monkeypatch, demo_database, curator, employee
+):
+    db, _ = demo_database
+    maya, maya_csrf = curator
+    ravi, ravi_csrf = employee
+    (project_id,) = db.execute(
+        "SELECT id FROM projects WHERE slug = %s",
+        ("cb-demo-onboarding-ai",),
+    ).fetchone()
+
+    title = "Onboarding guide"
+    uploaded = upload_pdf(
+        maya, make_pdf(4), title, maya_csrf, project_id=project_id
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()["id"]
+
+    ordinal = 3
+    excerpt = "Fictional document, page 4"
+    page_spans = [{"page_number": 4, "start": 0, "end": len(excerpt)}]
+    query_vector = [1.0] + [0.0] * 1535
+
+    db.execute(
+        """
+        INSERT INTO document_chunks
+            (document_id, ordinal, text, page_spans, embedding)
+        VALUES (%s, %s, %s, %s, %s::vector)
+        """,
+        (document_id, ordinal, excerpt, Jsonb(page_spans), json.dumps(query_vector)),
+    )
+    db.execute(
+        "UPDATE documents SET status = 'ready' WHERE id = %s",
+        (document_id,),
+    )
+
+    answer_text = "Page 4 says: Fictional document, page 4."
+
+    def generate(*, client, question, sources):
+        (source,) = sources
+        assert source["text"] == excerpt
+        return {"answer": answer_text, "citations": [source["source_id"]]}
+
+    monkeypatch.setenv("OPENAI_API_KEY", "cb10-test-key")
+    monkeypatch.setattr(knowledge, "embed_texts", lambda texts: [query_vector])
+    monkeypatch.setattr(knowledge, "generate_answer", generate)
+
+    response = ravi.post(
+        ASK_URL,
+        headers={"X-CSRF-Token": ravi_csrf},
+        json={"question": "What does page 4 say?", "project_id": project_id},
+    )
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert answer["status"] == "answered"
+    assert answer["answer"] == answer_text
+    (citation,) = answer["citations"]
+
+    preview_url = (
+        f"{DOCUMENTS_URL}/{citation['document_id']}/chunks/{citation['ordinal']}"
+    )
+    preview = ravi.get(preview_url)
+    assert preview.status_code == 200, preview.text
+    assert preview.json() == {
+        "document_id": document_id,
+        "document_title": title,
+        "ordinal": ordinal,
+        "excerpt": excerpt,
+        "page_spans": page_spans,
+    }
+
+def test_ask_returns_503_when_generation_fails(monkeypatch, employee):
+    ravi, csrf_token = employee
+    excerpt = "Onboarding starts on Monday."
+    relevant_chunk = {
+        "document_id": 42,
+        "ordinal": 1,
+        "text": excerpt,
+        "distance": 0.10,
+    }
+    query_vector = [1.0] + [0.0] * 1535
+    generation_calls = []
+
+    def generate(*, client, question, sources):
+        generation_calls.append([source["text"] for source in sources])
+        raise AnswerProviderError("simulated upstream timeout")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "cb10-test-key")
+    monkeypatch.setattr(knowledge, "embed_texts", lambda texts: [query_vector])
+    monkeypatch.setattr(answers, "retrieve_chunks", lambda **kwargs: [relevant_chunk])
+    monkeypatch.setattr(knowledge, "generate_answer", generate)
+
+    response = ravi.post(
+        ASK_URL,
+        headers={"X-CSRF-Token": csrf_token},
+        json={"question": "When does onboarding start?"},
+    )
+
+    assert generation_calls == [[excerpt]]
+    assert response.status_code == 503, response.text
+    assert response.json() == {"detail": "Answer service temporarily unavailable."}
