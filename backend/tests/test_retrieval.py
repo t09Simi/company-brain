@@ -165,3 +165,68 @@ def test_retrieval_applies_project_visibility_before_limit(migration_schema):
 
     assert [hit["document_id"] for hit in maya_hits] == [private_document_id]
     assert [hit["document_id"] for hit in ravi_hits] == [visible_document_id]
+
+def test_retrieval_filters_requested_project_before_limit(migration_schema):
+    db = migration_schema
+    command.upgrade(Config("alembic.ini"), "head")
+    seed_demo()
+
+    (ravi_id,) = db.execute(
+        "SELECT id FROM users WHERE email = %s",
+        (DEMO_EMAIL,),
+    ).fetchone()
+    project_ids = dict(db.execute("SELECT slug, id FROM projects").fetchall())
+    requested_project_id = project_ids["cb-demo-onboarding-ai"]
+    other_project_id = project_ids["cb-demo-service-health"]
+
+    def insert_document_with_chunk(project_id, excerpt, embedding):
+        (document_id,) = db.execute(
+            """
+            INSERT INTO documents
+                (title, classification, status, uploaded_by, project_id)
+            VALUES (%s, 'company', 'ready', %s, %s)
+            RETURNING id
+            """,
+            (excerpt, ravi_id, project_id),
+        ).fetchone()
+        db.execute(
+            """
+            INSERT INTO document_chunks
+                (document_id, ordinal, text, page_spans, embedding)
+            VALUES (%s, 1, %s, %s, %s::vector)
+            """,
+            (
+                document_id,
+                excerpt,
+                Jsonb([{"page_number": 1, "start": 0, "end": len(excerpt)}]),
+                json.dumps(embedding),
+            ),
+        )
+        return document_id
+
+    query_embedding = fixed_vector(1.0, 0.0)
+    requested_document_id = insert_document_with_chunk(
+        requested_project_id,
+        "Onboarding passage.",
+        fixed_vector(1.0, 0.1),
+    )
+    other_document_id = insert_document_with_chunk(
+        other_project_id,
+        "Service health passage.",
+        query_embedding,
+    )
+
+    unscoped_hits = retrieve_chunks(
+        viewer_id=ravi_id,
+        query_embedding=query_embedding,
+        limit=1,
+    )
+    assert [hit["document_id"] for hit in unscoped_hits] == [other_document_id]
+
+    scoped_hits = retrieve_chunks(
+        viewer_id=ravi_id,
+        query_embedding=query_embedding,
+        limit=1,
+        project_id=requested_project_id,
+    )
+    assert [hit["document_id"] for hit in scoped_hits] == [requested_document_id]
