@@ -30,7 +30,7 @@ async function getSession(signal?: AbortSignal): Promise<Session | null> {
 }
 
 function App() {
-  const [session, setSession] = useState<Session | null | 'loading' | 'unavailable'>('loading')
+  const [session, setSession] = useState<Session | null | 'loading' | 'unavailable' | 'expired'>('loading')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const activityButton = useRef<HTMLButtonElement>(null)
@@ -154,9 +154,12 @@ function App() {
           <button type="button" onClick={() => window.location.reload()}>Try again</button>
         </>
       )}
-      {session === null && (
+      {(session === null || session === 'expired') && (
         <form className="sign-in" onSubmit={signIn}>
           <h2>Sign in</h2>
+          {session === 'expired' && (
+            <p role="status">Your session expired. Sign in again to continue.</p>
+          )}
           <label>
             Email
             <input name="email" type="email" autoComplete="username" required />
@@ -182,7 +185,13 @@ function App() {
               {busy ? 'Signing out…' : 'Sign out'}
             </button>
           </div>
-          <ProjectExplorer />
+          <ProjectExplorer
+            key={activeSession.csrfToken}
+            csrfToken={activeSession.csrfToken}
+            onSessionExpired={() => {
+              setSession((current) => current === activeSession ? 'expired' : current)
+            }}
+          />
           {activeSession.profile.role === 'curator' && (
             <DocumentUpload csrfToken={activeSession.csrfToken} />
           )}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
+import { KnowledgeAssistant, ProjectKnowledgeAssistant } from './KnowledgeAssistant'
 
 const API = '/api/v1'
 const FILTERS = [
@@ -22,6 +23,11 @@ type Detail = Project & {
   documents: { id: number; title: string }[]
 }
 type Resource<T> = { url: string; data: T } | { url: string; status: number }
+type ProjectExplorerProps = {
+  csrfToken: string
+  onSessionExpired: () => void
+}
+
 
 function useResource<T>(url: string) {
   const [result, setResult] = useState<Resource<T>>()
@@ -50,7 +56,7 @@ function useResource<T>(url: string) {
   }
 }
 
-function ProjectDetails({ id }: { id: string }) {
+function ProjectDetails({ id, csrfToken, onSessionExpired }: ProjectExplorerProps & { id: string }) {
   const { result, retry } = useResource<Detail>(`${API}/projects/${id}`)
   return (
     <section className="project-explorer" aria-label="Project details">
@@ -74,6 +80,12 @@ function ProjectDetails({ id }: { id: string }) {
             <dt>Preferred skills</dt><dd>{result.data.preferred_skills.join(', ') || 'None listed'}</dd>
             <dt>Technologies</dt><dd>{result.data.technologies.join(', ') || 'None listed'}</dd>
           </dl>
+          <ProjectKnowledgeAssistant
+            key={result.data.id}
+            project={{ id: result.data.id, name: result.data.name }}
+            csrfToken={csrfToken}
+            onSessionExpired={onSessionExpired}
+          />
             <h3>Documents</h3>
           {result.data.documents.length === 0 ? (
             <p>No documents available.</p>
@@ -201,7 +213,19 @@ function ProjectList() {
   )
 }
 
-export default function ProjectExplorer() {
-  const detail = /^\/projects\/(\d+)\/?$/.exec(window.location.pathname)
-  return detail ? <ProjectDetails id={detail[1]} /> : <ProjectList />
+export default function ProjectExplorer(props: ProjectExplorerProps) {
+  const path = window.location.pathname
+  const detail = /^\/projects\/(\d+)\/?$/.exec(path)
+  if (detail) return <ProjectDetails id={detail[1]} {...props} />
+
+  return (
+    <>
+      {path === '/' && (
+        <div className="project-ask">
+          <KnowledgeAssistant {...props} />
+        </div>
+      )}
+      <ProjectList />
+    </>
+  )
 }
