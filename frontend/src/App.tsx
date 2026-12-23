@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import './App.css'
 import ProjectExplorer from './ProjectExplorer'
 import DocumentUpload from './DocumentUpload'
+import OpportunityExplorer from './OpportunityExplorer'
 
 const CSRF_HEADER = 'X-CSRF-Token'
 const ACTIVITY_INTERVAL = 60_000
@@ -35,6 +36,12 @@ function App() {
   const [error, setError] = useState('')
   const activityButton = useRef<HTMLButtonElement>(null)
   const activeSession = typeof session === 'object' ? session : null
+  const path = window.location.pathname
+  const inOpportunities = path === '/opportunities' || path.startsWith('/opportunities/')
+  const expireSession = useCallback(() => {
+    setSession(current => current === activeSession ? 'expired' : current)
+  }, [activeSession])
+
 
   useEffect(() => {
     const controller = new AbortController()
@@ -185,14 +192,20 @@ function App() {
               {busy ? 'Signing out…' : 'Sign out'}
             </button>
           </div>
-          <ProjectExplorer
-            key={activeSession.csrfToken}
-            csrfToken={activeSession.csrfToken}
-            onSessionExpired={() => {
-              setSession((current) => current === activeSession ? 'expired' : current)
-            }}
-          />
-          {activeSession.profile.role === 'curator' && (
+          <nav className="main-navigation" aria-label="Main navigation">
+            <a href="/" aria-current={inOpportunities ? undefined : 'page'}>Projects</a>
+            <a href="/opportunities" aria-current={inOpportunities ? 'page' : undefined}>Opportunities</a>
+          </nav>
+          {inOpportunities ? (
+            <OpportunityExplorer key={activeSession.csrfToken} onSessionExpired={expireSession} />
+          ) : (
+            <ProjectExplorer
+              key={activeSession.csrfToken}
+              csrfToken={activeSession.csrfToken}
+              onSessionExpired={expireSession}
+            />
+          )}
+          {!inOpportunities && activeSession.profile.role === 'curator' && (
             <DocumentUpload csrfToken={activeSession.csrfToken} />
           )}
         </>

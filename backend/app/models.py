@@ -167,3 +167,30 @@ class ProjectTechnology(Base):
     technology_id: Mapped[int] = mapped_column(
         ForeignKey("technologies.id", ondelete="CASCADE"), primary_key=True
     )
+
+class OpportunitySkill(Base):
+    __tablename__ = "opportunity_skills"
+    __table_args__ = (
+        CheckConstraint("requirement IN ('required', 'preferred')", name="requirement"),
+        Index("ix_opportunity_skills_skill_id", "skill_id"),
+    )
+
+    opportunity_id: Mapped[int] = mapped_column(
+        ForeignKey("opportunities.id", ondelete="CASCADE"), primary_key=True
+    )
+    skill_id: Mapped[int] = mapped_column(
+        ForeignKey("skills.id", ondelete="CASCADE"), primary_key=True
+    )
+    requirement: Mapped[str] = mapped_column(Text)
+
+
+class OpportunityTag(Base):
+    __tablename__ = "opportunity_tags"
+    __table_args__ = (Index("ix_opportunity_tags_tag_id", "tag_id"),)
+
+    opportunity_id: Mapped[int] = mapped_column(
+        ForeignKey("opportunities.id", ondelete="CASCADE"), primary_key=True
+    )
+    tag_id: Mapped[int] = mapped_column(
+        ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True
+    )

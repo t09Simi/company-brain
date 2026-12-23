@@ -71,6 +71,7 @@ function ProjectDetails({ id, csrfToken, onSessionExpired }: ProjectExplorerProp
         <>
           <h2>{result.data.name}</h2>
           <p>{result.data.description}</p>
+          <p><a href={'/opportunities?project_id=' + result.data.id}>View open opportunities</a></p>
           <dl className="project-metadata">
             <dt>Team</dt><dd>{result.data.team}</dd>
             <dt>Vertical</dt><dd>{result.data.vertical}</dd>
