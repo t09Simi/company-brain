@@ -79,9 +79,14 @@ export function filterParams(filters: Filters): URLSearchParams {
   return params
 }
 
-export async function readJson<T>(url: string, signal: AbortSignal): Promise<{ data: T } | { status: number }> {
+export type JsonResult<T> = { data: T } | { status: number }
+
+export async function requestJson<T>(
+    url: string, signal: AbortSignal, options?: RequestInit,
+  ): Promise<JsonResult<T>> {
+
   try {
-    const response = await fetch(url, { signal, cache: 'no-store' })
+    const response = await fetch(url, { ...options, signal, cache: 'no-store' })
     if (!response.ok) return { status: response.status }
     return { data: await response.json() as T }
   } catch {

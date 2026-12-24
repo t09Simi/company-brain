@@ -2,15 +2,18 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, MouseEvent } from 'react'
 import {
   API_OPPORTUNITIES, MAX_SKILLS, OPPORTUNITIES, PAGE_SIZE,
-  filterParams, normalizeSkill, positiveId, readFilters, readJson,
+  filterParams, normalizeSkill, positiveId, readFilters, requestJson,
 } from './opportunityApi'
 import type { Filters, MatchBreakdown, Opportunity, OpportunityDetail, OpportunityPage } from './opportunityApi'
+import { MY_INTERESTS } from './opportunityInterestApi'
+import { LeadReviewPanel, MyInterests, PersonalInterestPanel } from './OpportunityInterests'
 import './OpportunityExplorer.css'
 
 type SessionProps = { onSessionExpired: () => void }
 type OpenOpportunity = (event: MouseEvent<HTMLAnchorElement>, id: number) => void
 type ChangeFilters = (change: (filters: Filters) => Filters) => void
-type Route = { view: 'list'; search: string } | { view: 'detail'; id: number | null }
+type Route = { view: 'list'; search: string } | { view: 'interests' }
+  | { view: 'detail'; id: number | null; fromInterests: boolean }
 
 const points = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
 const postedDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' })
@@ -20,8 +23,13 @@ function readRoute(): Route {
   if (pathname === OPPORTUNITIES || pathname === OPPORTUNITIES + '/') {
     return { view: 'list', search }
   }
+
+  if (pathname === MY_INTERESTS || pathname === MY_INTERESTS + '/') {
+    return { view: 'interests' }
+  }
+
   const segment = /^\/opportunities\/(\d+)\/?$/.exec(pathname)?.[1]
-  return { view: 'detail', id: positiveId(segment ?? null) }
+  return { view: 'detail', id: positiveId(segment ?? null), fromInterests: !!window.history.state?.fromMyInterests }
 }
 
 function isPlainClick(event: MouseEvent<HTMLAnchorElement>) {
@@ -75,7 +83,7 @@ function ProjectScope({ projectId, clear, onSessionExpired }: SessionProps & {
   const [name, setName] = useState('')
   useEffect(() => {
     const controller = new AbortController()
-    void readJson<{ name: string }>('/api/v1/projects/' + projectId, controller.signal).then(result => {
+    void requestJson<{ name: string }>('/api/v1/projects/' + projectId, controller.signal).then(result => {
       if (controller.signal.aborted) return
       if ('data' in result) setName(result.data.name)
       else if (result.status === 401) onSessionExpired()
@@ -132,7 +140,7 @@ function OpportunityResults({ query, open, broadenStatus, clearSearch, onSession
     const params = new URLSearchParams(query)
     params.set('page_size', String(PAGE_SIZE))
     params.set('page', String(request.page))
-    void readJson<OpportunityPage>(API_OPPORTUNITIES + '?' + params, controller.signal).then(result => {
+    void requestJson<OpportunityPage>(API_OPPORTUNITIES + '?' + params, controller.signal).then(result => {
       if (controller.signal.aborted) return
       if ('status' in result) {
         if (result.status === 401) onSessionExpired()
@@ -300,18 +308,26 @@ function OpportunityList({ search, update, open, onSessionExpired }: SessionProp
   )
 }
 
-function OpportunityDetails({ id, back, onSessionExpired }: SessionProps & {
+function OpportunityDetails({
+  id, back, backHref, fromInterests, openMyInterests, csrfToken, onSessionExpired,
+}: SessionProps & {
+
   id: number | null
+  csrfToken: string
+  fromInterests: boolean
+  backHref: string
   back: (event: MouseEvent<HTMLAnchorElement>) => void
+  openMyInterests: (event: MouseEvent<HTMLAnchorElement>) => void
 }) {
   const [result, setResult] = useState<{ data: OpportunityDetail } | { status: number }>()
   const [attempt, setAttempt] = useState(0)
+  const [closedDuringSubmission, setClosedDuringSubmission] = useState(false)
   const title = useRef<HTMLHeadingElement>(null)
   useEffect(() => { title.current?.focus({ preventScroll: true }) }, [])
   useEffect(() => {
     if (id === null) return
     const controller = new AbortController()
-    void readJson<OpportunityDetail>(API_OPPORTUNITIES + '/' + id, controller.signal).then(value => {
+    void requestJson<OpportunityDetail>(API_OPPORTUNITIES + '/' + id, controller.signal).then(value => {
       if (controller.signal.aborted) return
       if ('status' in value && value.status === 401) onSessionExpired()
       else setResult(value)
@@ -321,9 +337,12 @@ function OpportunityDetails({ id, back, onSessionExpired }: SessionProps & {
 
   const unavailable = id === null || (result && 'status' in result && result.status === 404)
   const item = result && 'data' in result ? result.data : undefined
+  const status = closedDuringSubmission ? 'closed' : item?.status
   return (
     <section className="opportunity-explorer" aria-labelledby="opportunity-detail-heading">
-      {!unavailable && <p><a href={OPPORTUNITIES} onClick={back}>Back to opportunities</a></p>}
+     {!unavailable && (
+        <p><a href={backHref} onClick={back}>{fromInterests ? 'Back to My interests' : 'Back to opportunities'}</a></p>
+      )}
       <h2 id="opportunity-detail-heading" tabIndex={-1} ref={title}>
         {unavailable ? 'Opportunity unavailable' : item?.title ?? 'Opportunity details'}
       </h2>
@@ -331,17 +350,22 @@ function OpportunityDetails({ id, back, onSessionExpired }: SessionProps & {
         <p><a href={OPPORTUNITIES}>Browse opportunities</a></p>
       ) : !result ? (
         <p role="status">Loading opportunity…</p>
-      ) : item ? (
+      ) : item && status ? (
         <>
           <p><a href={'/projects/' + item.project_id}>{item.project_name}</a></p>
           <p className="opportunity-description">{item.description}</p>
           <dl className="opportunity-facts">
             <div><dt>Match</dt><dd>{matchLabel(item.match.score)}</dd></div>
-            <div><dt>Status</dt><dd><StatusBadge status={item.status} /></dd></div>
+            <div><dt>Status</dt><dd><StatusBadge status={status} /></dd></div>
             <div><dt>Eligibility</dt><dd>
-              {item.eligible ? 'Eligible · This opportunity is open.' : 'Ineligible · This opportunity is closed.'}
+              {status === 'open' && item.eligible
+              ? 'Eligible · This opportunity is open.' : 'Ineligible · This opportunity is closed.'}
             </dd></div>
           </dl>
+          <PersonalInterestPanel opportunityId={item.id} opportunityStatus={status} csrfToken={csrfToken}
+            onSessionExpired={onSessionExpired} onClosed={() => setClosedDuringSubmission(true)}
+            onUnavailable={() => setResult({ status: 404 })} openMyInterests={openMyInterests} />
+          <LeadReviewPanel opportunityId={item.id} csrfToken={csrfToken} onSessionExpired={onSessionExpired} />
           <h3>Match breakdown</h3>
           <MatchReasons match={item.match} />
         </>
@@ -355,10 +379,11 @@ function OpportunityDetails({ id, back, onSessionExpired }: SessionProps & {
   )
 }
 
-export default function OpportunityExplorer({ onSessionExpired }: SessionProps) {
+export default function OpportunityExplorer({ csrfToken, onSessionExpired }: SessionProps & { csrfToken: string }) {
   const [route, setRoute] = useState(readRoute)
   const [listSearch, setListSearch] = useState(() => route.view === 'list' ? route.search : null)
   const returnPosition = useRef<{ id: number; top: number }>(null)
+  const browseHref = OPPORTUNITIES + (listSearch ?? '')
 
   useEffect(() => {
     function restoreRoute() {
@@ -389,27 +414,62 @@ export default function OpportunityExplorer({ onSessionExpired }: SessionProps) 
   const open: OpenOpportunity = (event, id) => {
     if (!isPlainClick(event)) return
     event.preventDefault()
-    returnPosition.current = { id, top: window.scrollY }
-    window.history.pushState({ cb12FromExplorer: true }, '', OPPORTUNITIES + '/' + id)
-    setRoute({ view: 'detail', id })
+    const fromInterests = route.view === 'interests'
+    returnPosition.current = fromInterests ? null : { id, top: window.scrollY }
+    window.history.pushState({ cb12FromExplorer: !fromInterests, fromMyInterests: fromInterests }, '', OPPORTUNITIES + '/' + id)
+    setRoute({ view: 'detail', id, fromInterests })
     window.scrollTo(0, 0)
   }
 
   function back(event: MouseEvent<HTMLAnchorElement>) {
-    if (!isPlainClick(event) || !window.history.state?.cb12FromExplorer) return
+    if (!isPlainClick(event) || !(window.history.state?.cb12FromExplorer || window.history.state?.fromMyInterests)) return
     event.preventDefault()
     window.history.back()
   }
 
+  function browse(event: MouseEvent<HTMLAnchorElement>) {
+    if (!isPlainClick(event)) return
+    event.preventDefault()
+    if (route.view === 'list') return
+    const search = listSearch ?? ''
+    returnPosition.current = null
+    window.history.pushState(null, '', OPPORTUNITIES + search)
+    setListSearch(search)
+    setRoute({ view: 'list', search })
+    window.scrollTo(0, 0)
+  }
+
+  function openMyInterests(event: MouseEvent<HTMLAnchorElement>) {
+    if (!isPlainClick(event)) return
+    event.preventDefault()
+    if (route.view === 'interests') return
+    window.history.pushState(null, '', MY_INTERESTS)
+    setRoute({ view: 'interests' })
+    window.scrollTo(0, 0)
+  }
+
+
   return (
     <>
+      <nav className="opportunity-subnav" aria-label="Opportunities navigation">
+        <a href={browseHref} onClick={browse} aria-current={route.view === 'list' ? 'page' : undefined}>Browse</a>
+        <a href={MY_INTERESTS} onClick={openMyInterests} aria-current={route.view === 'interests' ? 'page' : undefined}>
+          My interests
+        </a>
+      </nav>
+
       {listSearch !== null && (
-        <div hidden={route.view === 'detail'}>
+        <div hidden={route.view !== 'list'}>
           <OpportunityList search={listSearch} update={update} open={open} onSessionExpired={onSessionExpired} />
         </div>
       )}
+      {route.view === 'interests' && (
+        <MyInterests browseHref={browseHref} browse={browse} open={open} onSessionExpired={onSessionExpired} />
+      )}
       {route.view === 'detail' && (
-        <OpportunityDetails key={route.id ?? 'unavailable'} id={route.id} back={back} onSessionExpired={onSessionExpired} />
+        <OpportunityDetails key={route.id ?? 'unavailable'} id={route.id} back={back}
+          backHref={route.fromInterests ? MY_INTERESTS : browseHref} fromInterests={route.fromInterests}
+          openMyInterests={openMyInterests} csrfToken={csrfToken} onSessionExpired={onSessionExpired} />
       )}
     </>
   )

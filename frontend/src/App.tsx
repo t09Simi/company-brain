@@ -197,7 +197,8 @@ function App() {
             <a href="/opportunities" aria-current={inOpportunities ? 'page' : undefined}>Opportunities</a>
           </nav>
           {inOpportunities ? (
-            <OpportunityExplorer key={activeSession.csrfToken} onSessionExpired={expireSession} />
+            <OpportunityExplorer key={activeSession.csrfToken} csrfToken={activeSession.csrfToken}
+              onSessionExpired={expireSession} />
           ) : (
             <ProjectExplorer
               key={activeSession.csrfToken}
