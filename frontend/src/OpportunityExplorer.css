@@ -5,7 +5,7 @@
   margin-top: 1.25rem;
 }
 
-.main-navigation a {
+.main-navigation a, .opportunity-subnav a {
   color: #174d38;
   font-weight: 650;
   padding: 0.45rem 0.75rem;
@@ -13,7 +13,7 @@
   border-radius: 0.5rem;
 }
 
-.main-navigation a[aria-current="page"] {
+.main-navigation a[aria-current="page"], .opportunity-subnav a[aria-current="page"] {
   background: #edf5ef;
   border-color: #a6b9ad;
   text-decoration: none;
@@ -121,3 +121,26 @@
 .opportunity-retry { align-items: center; border-color: #a32424; background: #fff1ef; }
 .opportunity-retry p { margin: 0; color: #812323; }
 .opportunity-explorer button:disabled { cursor: default; }
+
+.opportunity-subnav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.opportunity-interest-panel {
+  border: 1px solid #d9e3dd;
+  border-radius: 0.65rem;
+  margin: 0.75rem 0;
+  padding: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.opportunity-interest-panel p { margin: 0.4rem 0; }
+.opportunity-interest-panel h4 { margin: 0 0 0.35rem; }
+.interest-review-group { margin-top: 0.65rem; }
+.interest-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; }
+.interest-dates { margin: 0.35rem 0 0; font-size: 0.875rem; }
+.interest-status-submitted { background: #e6edf5; color: #284760; }
+.interest-status-reviewed { background: #deeee4; color: #174d38; }

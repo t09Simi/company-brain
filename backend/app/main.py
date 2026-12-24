@@ -4,6 +4,7 @@ from app.documents import router as documents_router
 from app.db import connect_database
 from app.knowledge import router as knowledge_router
 from app.opportunities import router as opportunities_router
+from app.opportunity_interests import router as opportunity_interests_router
 
 import psycopg
 from fastapi import FastAPI, HTTPException
@@ -14,6 +15,7 @@ app.include_router(projects_router, prefix="/api/v1")
 app.include_router(documents_router, prefix="/api/v1")
 app.include_router(knowledge_router, prefix="/api/v1")
 app.include_router(opportunities_router, prefix="/api/v1")
+app.include_router(opportunity_interests_router, prefix="/api/v1")
 
 @app.get('/health/live')
 async def read_main():

@@ -1,4 +1,5 @@
 import logging
+from typing import Literal
 from uuid import uuid4
 
 import psycopg
@@ -8,6 +9,16 @@ from app.db import connect_database
 
 logger = logging.getLogger(__name__)
 
+def record_interest_transition(
+    cursor, *, actor_user_id: int, interest_id: int, action: Literal["submit", "review"]
+) -> None:
+    cursor.execute(
+        """
+        INSERT INTO audit_events (actor_user_id, action, resource_id, outcome, request_id)
+        VALUES (%s, %s, %s, 'success', %s)
+        """,
+        (actor_user_id, f"opportunity_interest_{action}", str(interest_id), uuid4()),
+    )
 
 def record_access_unavailable(
     *, actor_user_id: int, action: str, resource_id: str
