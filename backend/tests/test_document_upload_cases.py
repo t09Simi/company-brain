@@ -2,6 +2,7 @@
 import json
 import os
 
+import httpx
 import pymupdf
 import pytest
 from alembic import command
@@ -851,6 +852,440 @@ def test_ask_citation_opens_source_preview(
         "excerpt": excerpt,
         "page_spans": page_spans,
     }
+
+def test_offline_maya_ravi_knowledge_access(
+    monkeypatch, demo_database, curator, employee
+):
+    from app.answer_provider import generate_answer
+
+    db, finance_group_id = demo_database
+    maya, maya_csrf = curator
+    ravi, ravi_csrf = employee
+    (project_id,) = db.execute(
+        "SELECT id FROM projects WHERE slug = 'cb-demo-onboarding-ai'"
+    ).fetchone()
+
+    finance_question = "Who approves a budget exception?"
+    company_question = "Where is the expense form?"
+    finance_excerpt = "Budget exceptions require approval from the Finance lead."
+    company_excerpt = "The expense form is on the staff portal."
+    finance_title = "Finance guide"
+    ordinal = 1
+
+    def vector(x, y):
+        return [x, y] + [0.0] * 1534
+
+    def publish_guide(title, pages, embedding, **access_fields):
+        with pymupdf.open() as pdf:
+            for page_text in pages:
+                pdf.new_page().insert_text((72, 72), page_text)
+            pdf_bytes = pdf.tobytes()
+
+        uploaded = upload_pdf(
+            maya, pdf_bytes, title, maya_csrf, project_id=project_id, **access_fields
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        document_id = uploaded.json()["id"]
+        excerpt = pages[-1]
+        page_spans = [{"page_number": len(pages), "start": 0, "end": len(excerpt)}]
+        db.execute(
+            """
+            INSERT INTO document_chunks
+                (document_id, ordinal, text, page_spans, embedding)
+            VALUES (%s, %s, %s, %s, %s::vector)
+            """,
+            (document_id, ordinal, excerpt, Jsonb(page_spans), json.dumps(embedding)),
+        )
+        db.execute("UPDATE documents SET status = 'ready' WHERE id = %s", (document_id,))
+        return document_id
+
+    finance_id = publish_guide(
+        finance_title,
+        ["Finance guide cover page.", finance_excerpt],
+        vector(1.0, 0.0),
+        classification="restricted",
+        group_ids=finance_group_id,
+    )
+    company_id = publish_guide("Company guide", [company_excerpt], vector(1.0, 2.0))
+
+    # The Finance query matches only the Finance chunk. The company query puts
+    # both chunks within the distance cutoff, with the Finance chunk first.
+    query_vectors = {
+        finance_question: vector(1.0, 0.0),
+        company_question: vector(1.0, 0.5),
+    }
+    expected_answers = {
+        finance_question: finance_excerpt,
+        company_question: company_excerpt,
+    }
+    provider_requests = []
+
+    def record_request(request):
+        assert request.method == "POST"
+        assert request.url.path == "/v1/responses"
+        payload = json.loads(request.content)
+        provider_requests.append(payload)
+        user_input = json.loads(payload["input"][1]["content"])
+        answer = expected_answers[user_input["question"]]
+        source_id = next(
+            source["source_id"]
+            for source in user_input["sources"]
+            if source["text"] == answer
+        )
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": json.dumps({"answer": answer, "citations": [source_id]}),
+                    }],
+                }],
+            },
+        )
+
+    def generate_offline(*, client, question, sources):
+        with httpx.Client(
+            base_url=client.base_url,
+            transport=httpx.MockTransport(record_request),
+        ) as offline_client:
+            return generate_answer(client=offline_client, question=question, sources=sources)
+
+    def embed_offline(texts):
+        return [query_vectors[text] for text in texts]
+
+    monkeypatch.setenv("OPENAI_API_KEY", "cb14-test-key")
+    monkeypatch.setattr(knowledge, "embed_texts", embed_offline)
+    monkeypatch.setattr(knowledge, "generate_answer", generate_offline)
+
+    def ask(client, csrf_token, question):
+        response = client.post(
+            ASK_URL,
+            headers={"X-CSRF-Token": csrf_token},
+            json={"question": question, "project_id": project_id},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def last_provider_input():
+        return json.loads(provider_requests[-1]["input"][1]["content"])
+
+    maya_answer = ask(maya, maya_csrf, finance_question)
+    assert maya_answer == {
+        "status": "answered",
+        "answer": finance_excerpt,
+        "citations": [{"document_id": finance_id, "ordinal": ordinal}],
+    }
+    assert len(provider_requests) == 1
+    assert last_provider_input() == {
+        "question": finance_question,
+        "sources": [{"source_id": "S1", "text": finance_excerpt}],
+    }
+
+    (citation,) = maya_answer["citations"]
+    preview_url = f"{DOCUMENTS_URL}/{citation['document_id']}/chunks/{citation['ordinal']}"
+    preview = maya.get(preview_url)
+    assert preview.status_code == 200, preview.text
+    assert preview.json() == {
+        "document_id": finance_id,
+        "document_title": finance_title,
+        "ordinal": ordinal,
+        "excerpt": finance_excerpt,
+        "page_spans": [{"page_number": 2, "start": 0, "end": len(finance_excerpt)}],
+    }
+
+    insufficient = {"status": "insufficient_evidence", "answer": None, "citations": []}
+    assert ask(ravi, ravi_csrf, finance_question) == insufficient
+    assert len(provider_requests) == 1
+
+    missing = maya.get(f"{DOCUMENTS_URL}/{finance_id}/chunks/{ordinal + 1}")
+    denied = ravi.get(preview_url)
+    assert denied.status_code == missing.status_code == 404
+    assert denied.json() == missing.json() == {"detail": "Source not found."}
+
+    expected_company_answer = {
+        "status": "answered",
+        "answer": company_excerpt,
+        "citations": [{"document_id": company_id, "ordinal": ordinal}],
+    }
+    assert ask(maya, maya_csrf, company_question) == expected_company_answer
+    assert len(provider_requests) == 2
+    assert last_provider_input() == {
+        "question": company_question,
+        "sources": [
+            {"source_id": "S1", "text": finance_excerpt},
+            {"source_id": "S2", "text": company_excerpt},
+        ],
+    }
+
+    assert ask(ravi, ravi_csrf, company_question) == expected_company_answer
+    assert len(provider_requests) == 3
+    assert last_provider_input() == {
+        "question": company_question,
+        "sources": [{"source_id": "S1", "text": company_excerpt}],
+    }
+    assert finance_excerpt not in json.dumps(provider_requests[-1])
+
+    revoked = db.execute(
+        """
+        DELETE FROM access_group_memberships
+        WHERE group_id = %s AND user_id = (SELECT id FROM users WHERE email = %s)
+        """,
+        (finance_group_id, SECOND_DEMO_EMAIL),
+    )
+    assert revoked.rowcount == 1
+    revoked_preview = maya.get(preview_url)
+    assert revoked_preview.status_code == 404
+    assert revoked_preview.json() == missing.json()
+    assert ask(maya, maya_csrf, finance_question) == insufficient
+    assert len(provider_requests) == 3
+
+
+def mock_indexing_provider(monkeypatch, reply):
+    # Install after creating the API TestClients so their transport stays in place.
+    real_client = httpx.Client
+
+    def open_provider_client(**kwargs):
+        assert kwargs["base_url"] == "https://api.openai.com/v1/"
+        return real_client(transport=httpx.MockTransport(reply), **kwargs)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "cb14-ingestion-test-key")
+    monkeypatch.setattr(httpx, "Client", open_provider_client)
+
+
+def test_uploaded_pdf_is_searchable_after_indexing_rate_limit(
+    monkeypatch, demo_database, curator, employee
+):
+    from datetime import timedelta
+
+    from app.document_worker import process_next_document
+    from app.embeddings import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL
+    from app.indexing import process_next_indexing_document
+
+    db, _ = demo_database
+    maya, maya_csrf = curator
+    ravi, ravi_csrf = employee
+    (project_id,) = db.execute(
+        "SELECT id FROM projects WHERE slug = 'cb-demo-onboarding-ai'"
+    ).fetchone()
+
+    title = "Onboarding equipment pickup guide"
+    excerpt = "New hires pick up their onboarding equipment in Room Juniper."
+    question = "Where do new hires pick up their equipment?"
+    answer = "New hires pick up their equipment in Room Juniper."
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.new_page().insert_text((72, 72), excerpt)
+        pdf_bytes = pdf.tobytes()
+
+    embedding = [1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
+    embedding_inputs = []
+    answer_inputs = []
+    retry_after_seconds = 120
+
+    def provider_reply(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        payload = json.loads(request.content)
+        if request.url.path == "/v1/embeddings":
+            (text,) = payload["input"]
+            assert text in (excerpt, question)
+            embedding_inputs.append(text)
+            if embedding_inputs == [excerpt]:
+                return httpx.Response(
+                    429,
+                    headers={"Retry-After": str(retry_after_seconds)},
+                    json={"error": {"type": "rate_limit_error"}},
+                )
+            return httpx.Response(
+                200,
+                json={"model": EMBEDDING_MODEL, "data": [{"index": 0, "embedding": embedding}]},
+            )
+
+        assert request.url.path == "/v1/responses"
+        provider_input = json.loads(payload["input"][1]["content"])
+        answer_inputs.append(provider_input)
+        (source,) = provider_input["sources"]
+        assert source["text"] == excerpt
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": json.dumps({"answer": answer, "citations": [source["source_id"]]}),
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+
+    mock_indexing_provider(monkeypatch, provider_reply)
+
+    upload = upload_pdf(maya, pdf_bytes, title, maya_csrf, project_id=project_id)
+    assert upload.status_code == 201, upload.text
+    assert upload.json()["status"] == "pending"
+    document_id = upload.json()["id"]
+    document_url = f"{DOCUMENTS_URL}/{document_id}"
+    preview_url = f"{document_url}/chunks/1"
+
+    def check_uploader_status(status, failure_message=None):
+        response = maya.get(f"{document_url}/status")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"status": status, "failure_message": failure_message}
+
+    def ask_as_ravi():
+        response = ravi.post(
+            ASK_URL,
+            headers={"X-CSRF-Token": ravi_csrf},
+            json={"question": question, "project_id": project_id},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert process_next_document() is True
+    (attempt_started_at,) = db.execute("SELECT CURRENT_TIMESTAMP").fetchone()
+    assert process_next_indexing_document() is True
+    check_uploader_status("extracted", "Text extracted. Indexing will retry shortly.")
+    failures, retry_at = db.execute(
+        "SELECT index_failures, index_retry_at FROM documents WHERE id = %s",
+        (document_id,),
+    ).fetchone()
+    assert failures == 1
+    assert retry_at is not None
+    assert retry_at >= attempt_started_at + timedelta(seconds=retry_after_seconds)
+    assert process_next_indexing_document() is False
+    assert embedding_inputs == [excerpt]
+
+    assert ravi.get(preview_url).status_code == 404
+    assert ask_as_ravi() == {
+        "status": "insufficient_evidence",
+        "answer": None,
+        "citations": [],
+    }
+    assert answer_inputs == []
+
+    db.execute(
+        "UPDATE documents SET index_retry_at = CURRENT_TIMESTAMP WHERE id = %s",
+        (document_id,),
+    )
+    assert process_next_indexing_document() is True
+    check_uploader_status("ready")
+    assert db.execute(
+        "SELECT index_failures, index_retry_at FROM documents WHERE id = %s",
+        (document_id,),
+    ).fetchone() == (0, None)
+
+    result = ask_as_ravi()
+    assert result == {
+        "status": "answered",
+        "answer": answer,
+        "citations": [{"document_id": document_id, "ordinal": 1}],
+    }
+    assert embedding_inputs == [excerpt, question, excerpt, question]
+    assert answer_inputs == [{
+        "question": question,
+        "sources": [{"source_id": "S1", "text": excerpt}],
+    }]
+    (citation,) = result["citations"]
+    url = f"{DOCUMENTS_URL}/{citation['document_id']}/chunks/{citation['ordinal']}"
+    preview = ravi.get(url)
+    assert preview.status_code == 200, preview.text
+    assert preview.json() == {
+        **citation,
+        "document_title": title,
+        "excerpt": excerpt,
+        "page_spans": [{"page_number": 2, "start": 0, "end": len(excerpt)}],
+    }
+
+
+def test_uploaded_pdf_indexing_quota_exhaustion_is_terminal(
+    monkeypatch, demo_database, curator, employee, valid_pdf
+):
+    from app.document_worker import process_next_document
+    from app.embeddings import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL
+    from app.indexing import process_next_indexing_document
+
+    db, _ = demo_database
+    maya, maya_csrf = curator
+    ravi, ravi_csrf = employee
+    (project_id,) = db.execute(
+        "SELECT id FROM projects WHERE slug = 'cb-demo-onboarding-ai'"
+    ).fetchone()
+
+    excerpt = "Fictional document, page 1"
+    question = "What text appears on page 1 of the onboarding handout?"
+    embedding = [1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
+    embedding_inputs = []
+
+    def provider_reply(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/v1/embeddings", "A failed document must never reach generation."
+        (text,) = json.loads(request.content)["input"]
+        assert text in (excerpt, question)
+        embedding_inputs.append(text)
+        if embedding_inputs == [excerpt]:
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "type": "insufficient_quota",
+                        "code": "credit_balance_exhausted",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"model": EMBEDDING_MODEL, "data": [{"index": 0, "embedding": embedding}]},
+        )
+
+    mock_indexing_provider(monkeypatch, provider_reply)
+    upload = upload_pdf(maya, valid_pdf, "Onboarding handout", maya_csrf, project_id=project_id)
+    assert upload.status_code == 201, upload.text
+    document_id = upload.json()["id"]
+    document_url = f"{DOCUMENTS_URL}/{document_id}"
+
+    assert process_next_document() is True
+    assert process_next_indexing_document() is True
+    status = maya.get(f"{document_url}/status")
+    assert status.status_code == 200, status.text
+    assert status.json() == {
+        "status": "failed",
+        "failure_message": "Text extracted, but indexing failed.",
+    }
+    assert db.execute(
+        "SELECT index_failures, index_retry_at FROM documents WHERE id = %s",
+        (document_id,),
+    ).fetchone() == (1, None)
+    assert process_next_indexing_document() is False
+    assert embedding_inputs == [excerpt]
+
+    # Ravi's question gets an embedding even though the PDF failed to index.
+    response = ravi.post(
+        ASK_URL,
+        headers={"X-CSRF-Token": ravi_csrf},
+        json={"question": question, "project_id": project_id},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "status": "insufficient_evidence",
+        "answer": None,
+        "citations": [],
+    }
+    assert embedding_inputs == [excerpt, question]
+
+    preview = ravi.get(f"{document_url}/chunks/1")
+    assert preview.status_code == 404, preview.text
+    assert preview.json() == {"detail": "Source not found."}
+
 
 def test_ask_returns_503_when_generation_fails(monkeypatch, employee):
     ravi, csrf_token = employee

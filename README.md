@@ -1,104 +1,102 @@
 # Company Brain
 
-## Run the local authentication demo
+Company Brain helps employees find internal projects, ask questions about documents they can access, and express interest in project opportunities. Project leads can review those submissions. The Knowledge Assistant returns source citations so users can check answers against the supporting excerpts.
 
-Start Docker Desktop in Linux container mode. From the repository root in
-PowerShell, keep the existing `.env` or copy the example on your first run.
+## Hosted demo
+
+The public HTTPS URL will be added here after deployment and smoke testing.
+
+## Tech stack
+
+| Component | Technology | Responsibility |
+| --- | --- | --- |
+| Web app | React, TypeScript, Vite, Node.js 22 | Project and opportunity search, PDF upload, Knowledge Assistant, and interest review |
+| API | Python 3.14, FastAPI, Uvicorn, psycopg | Authentication, permissions, search, uploads, and answer orchestration |
+| Data | PostgreSQL 17, pgvector, Alembic | Application data, document chunks, vector search, and schema migrations |
+| Document worker | Python, PyMuPDF | Extracts selectable PDF text, creates chunks with page spans, and indexes the chunks |
+| OpenAI | `text-embedding-3-small`, `gpt-4.1-mini` | Embeds chunks and questions, and generates answers from retrieved excerpts |
+| Tooling | Docker Compose, pytest, GitHub Actions | Local services, backend tests, and CI builds |
+
+The browser uses one origin for pages and API requests. The worker processes PDFs separately from the web request. The API filters retrieval by the signed-in user's document and project permissions before sending excerpts to OpenAI, then checks access again when serving a cited excerpt.
+
+## Run locally
+
+### 1. Prepare the checkout
+
+Install Git and start Docker Desktop in Linux container mode with Docker Compose available. Use PowerShell 7 from the repository root. If you already have a checkout, open that directory and run the configuration command there.
 
 ```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+git clone https://github.com/t09Simi/company-brain.git
+Set-Location company-brain
+```
+
+```powershell
+if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example' -Destination '.env' }
+```
+
+Compose supplies `POSTGRES_HOST=db` and `POSTGRES_PORT=5432` to the API and worker. The root `.env` supplies `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD`. Set `OPENAI_API_KEY` there when you want to run the live Knowledge Assistant. Keep `.env` with your local secrets. [Docker Compose environment variables](https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/)
+
+### 2. Build, migrate, seed, and start
+
+```powershell
 docker compose up -d --wait db
 docker compose build backend frontend
 docker compose run --rm --no-deps backend python -m alembic upgrade head
 docker compose run --rm --no-deps backend python -m app.seed_demo
+docker compose run --rm --no-deps backend python -m app.seed_opportunities
 docker compose up -d --wait backend frontend
 ```
 
-Open [Company Brain](http://localhost:5173). Sign in with
-`ravi@example.test` and `CompanyBrainDemo-2026`. This fictional account is
-for the local demo. Rerunning the seed preserves existing passwords and
-refreshes the demo roles and group memberships.
+Once Uvicorn is listening, check the API. The readiness endpoint should report `status: ready` and confirms the database connection.
 
-Open DevTools → Network, turn on **Preserve log**, and sign in. The browser
-sends `POST /auth/login` and then asks `GET /me` for the profile. Reload the
-tab to see how `GET /me` restores the profile from the cookie. Click **Record
-activity** to see `POST /auth/activity`. Other clicks and key presses can also
-report activity at most once a minute. Finally, use **Sign out** to see
-`POST /auth/logout`.
+```powershell
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health/ready' -NoProxy
+```
 
-Vite proxies these requests to FastAPI while the browser stays on
-`localhost:5173`. This lets the browser send the same-origin session cookie
-and lets the page read the CSRF header. FastAPI enforces a 15-minute idle
-timeout and a 24-hour maximum from sign-in.
+Open the app at port `5173`, sign in, and search to exercise the migrated, seeded application. [Local app](http://127.0.0.1:5173) · [Local API readiness](http://127.0.0.1:8000/health/ready)
 
-## Run the classified PDF demo
+The current checkout seeds Maya (`maya@example.test`) and Ravi (`ravi@example.test`) with the local demo password `CompanyBrainDemo-2026`. As Ravi, search for **AI Onboarding Assistant** in Projects and **Build an onboarding checklist** in Opportunities. The Harbor Operations interview dataset is added separately before the hosted interview deployment.
 
-Run the setup commands above so Alembic applies the document migration before
-`python -m app.seed_demo`. That seed configures Maya as a curator in Finance
-and Ravi as an employee in Engineering. Both use the local demo password above.
+### 3. Enable live PDF indexing and answers
 
-1. Sign in as `maya@example.test`. In **Upload a PDF**, enter a title and
-   choose a PDF of at most 10 MiB and 50 pages.
-2. Upload one PDF as **Company** and link it to **AI Onboarding Assistant**.
-   Upload a second as **Restricted**, select **Finance**, and use the same
-   project. Each upload should return HTTP `201` and show **pending processing**.
-3. Sign out and sign in as `ravi@example.test`. Confirm Ravi can open
-   **AI Onboarding Assistant** and the upload form is absent.
-
-The metadata endpoint returns `404` while a PDF is pending. The PostgreSQL
-tests use a ready fixture to verify that Maya can read a Finance document and
-Ravi receives `404` for the same document.
-
-## Run the grounded answer demo
-
-Complete the local setup above, set `OPENAI_API_KEY` in your local `.env`, and
-start the backend and document worker.
+After setting `OPENAI_API_KEY` in `.env`, run the following command. Use a funded OpenAI project with access to both models in the stack table.
 
 ```powershell
 docker compose up -d --build --wait backend document-worker
+docker compose logs --tail 100 document-worker
 ```
 
-Upload a fictional PDF with selectable text and wait for it to finish indexing.
-Use a Company document Ravi can read, and ask a question the PDF answers. The
-answer service sends the question and matching excerpts to the provider.
+Sign in as Maya. Upload a fictional PDF with selectable text using **Upload a PDF**. The app accepts up to 10 MiB and 50 pages per file. Attach it to a project, wait for the document to become `ready`, and use **Ask about this project** to submit a question the PDF answers. Open the source preview to check the cited excerpt. Indexing sends PDF chunks to OpenAI. A question sends its text for embedding and the retrieved excerpts for answer generation.
 
-`POST /api/v1/knowledge/ask` requires a session cookie and the `X-CSRF-Token`
-header from sign-in. The JSON body takes a `question` of 1–2,000 characters after
-trimming. Include a `project_id` from `GET /api/v1/projects` to search only
-documents linked to that project. Omit it to search across documents the
-signed-in user can read.
-
-Run this from PowerShell to ask a question and open the first cited excerpt.
+### 4. Inspect or stop the stack
 
 ```powershell
-$cb10Base = "http://localhost:8000"
-$cb10LoginBody = @{
-    email = "ravi@example.test"
-    password = "CompanyBrainDemo-2026"
-} | ConvertTo-Json -Compress
-$cb10Login = Invoke-WebRequest -Method Post -Uri "$cb10Base/auth/login" `
-    -ContentType "application/json" -Body $cb10LoginBody -SessionVariable cb10Session
-
-$cb10Answer = Invoke-RestMethod -Method Post -Uri "$cb10Base/api/v1/knowledge/ask" `
-    -WebSession $cb10Session `
-    -Headers @{ "X-CSRF-Token" = @($cb10Login.Headers["X-CSRF-Token"])[0] } `
-    -ContentType "application/json" `
-    -Body (@{ question = "When does onboarding start?" } | ConvertTo-Json -Compress)
-$cb10Answer | ConvertTo-Json -Depth 5
-
-if ($cb10Answer.status -eq "answered") {
-    $cb10Citation = $cb10Answer.citations[0]
-    $cb10PreviewUrl = "$cb10Base/api/v1/documents/$($cb10Citation.document_id)/chunks/$($cb10Citation.ordinal)"
-    Invoke-RestMethod -Uri $cb10PreviewUrl -WebSession $cb10Session
-}
+docker compose ps
+docker compose logs --tail 100 backend document-worker
+docker compose down
 ```
 
-| HTTP | Result |
-| --- | --- |
-| `200` | `answered` includes answer text and citations with `document_id` and `ordinal`. The preview returns the cited excerpt and page spans after checking access again. |
-| `200` | `insufficient_evidence` means no authorized excerpts met the relevance cutoff. |
-| `200` | `access_revoked` or `invalid_provider_response` means the answer was withheld. |
-| `401` / `403` | A valid session is required. The request must also pass the same-origin and CSRF checks. |
-| `404` | The requested project is unavailable to the signed-in user. |
-| `422` | The request body is invalid. |
-| `503` | The answer service is temporarily unavailable. |
+`docker compose down` stops the services and keeps the database volume for the next run.
+
+## Tests and build
+
+GitHub Actions runs the backend pytest suite and the frontend production build. The default backend test command skips PostgreSQL integration tests. Those tests use `RUN_POSTGRES_TESTS=1` and PostgreSQL settings pointing at a disposable test database.
+
+Run the backend suite in the built API image from the repository root. The read-only mount makes the local backend source and tests available inside the container.
+
+```powershell
+$backendPath = (Resolve-Path -LiteralPath 'backend').Path
+docker compose run --rm --no-deps -e OPENAI_API_KEY= -e PYTHONDONTWRITEBYTECODE=1 `
+  -v "${backendPath}:/app:ro" backend python -m pytest -q -p no:cacheprovider
+```
+
+Build the production frontend with Node.js 22 from the repository root. Publish the resulting `frontend/dist/` directory through the production web service. [Vite static deployment](https://vite.dev/guide/static-deploy.html)
+
+```powershell
+Push-Location frontend
+npm ci
+npm run build
+Pop-Location
+```
+
+
