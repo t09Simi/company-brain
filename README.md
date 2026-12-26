@@ -2,9 +2,9 @@
 
 Company Brain helps employees find internal projects, ask questions about documents they can access, and express interest in project opportunities. Project leads can review those submissions. The Knowledge Assistant returns source citations so users can check answers against the supporting excerpts.
 
-## Hosted demo
+## Live Company Brain demo
 
-The public HTTPS URL will be added here after deployment and smoke testing.
+https://company-brain-interview.onrender.com
 
 ## Tech stack
 
