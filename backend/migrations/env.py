@@ -1,7 +1,7 @@
 import os
 
 from alembic import context
-from sqlalchemy import URL, create_engine, pool
+from sqlalchemy import URL, create_engine, make_url, pool
 
 from app.models import Base
 
@@ -16,8 +16,12 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-def run_migrations_online() -> None:
-    url = URL.create(
+def database_url() -> URL:
+    configured_url = os.environ.get("DATABASE_URL")
+    if configured_url:
+        return make_url(configured_url).set(drivername="postgresql+psycopg")
+
+    return URL.create(
         "postgresql+psycopg",
         username=os.environ["POSTGRES_USER"],
         password=os.environ["POSTGRES_PASSWORD"],
@@ -25,7 +29,10 @@ def run_migrations_online() -> None:
         port=int(os.environ.get("POSTGRES_PORT", "5432")),
         database=os.environ["POSTGRES_DB"],
     )
-    engine = create_engine(url, poolclass=pool.NullPool)
+
+
+def run_migrations_online() -> None:
+    engine = create_engine(database_url(), poolclass=pool.NullPool)
     with engine.connect() as connection:
         context.configure(connection=connection, target_metadata=Base.metadata)
         with context.begin_transaction():
